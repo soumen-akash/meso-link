@@ -1,39 +1,47 @@
 <div align="center">
-  <img src="docs/logo.png" alt="Meso Link Logo" width="96" height="96" />
+  <img src="docs/logo.png" alt="Meso Link Logo" width="92" height="92" />
   <h1>Meso Link</h1>
   <p><strong>Modern Android Video & Audio Downloader</strong></p>
   <p>
-    <a href="https://github.com/soumen-akash/meso-link/releases/latest">
-      <img src="https://img.shields.io/badge/Download-APK%20v2.1.1-5B4EFF?style=for-the-badge&logo=android&logoColor=white" alt="Download APK" />
+    <a href="https://github.com/soumen-akash/meso-link/releases/download/v2.1.1/MesoLink-2.1.1-universal.apk">
+      <img src="https://img.shields.io/badge/Download%20APK-v2.1.1-5B4EFF?style=for-the-badge&logo=android&logoColor=white" alt="Download APK" />
     </a>
-    <img src="https://img.shields.io/badge/Android-7.0%2B%20(API%2024--34)-0891B2?style=for-the-badge" alt="Android 7.0+" />
-    <img src="https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7C6CFF?style=for-the-badge&logo=kotlin&logoColor=white" alt="Kotlin & Jetpack Compose" />
+    <a href="https://github.com/soumen-akash/meso-link/releases/latest">
+      <img src="https://img.shields.io/badge/Releases-Latest-0891B2?style=for-the-badge" alt="Latest Release" />
+    </a>
+    <img src="https://img.shields.io/badge/Android-7.0%2B-7C6CFF?style=for-the-badge" alt="Android 7.0+" />
   </p>
+  <br />
+  <img src="docs/screenshots/meso-link-showcase.jpg" alt="Meso Link App Showcase" width="100%" />
 </div>
 
-**Meso Link** is a native Android app for saving social media videos and extracting audio tracks from links, featuring a clean adaptive Light & Dark glassmorphic interface, Media3 ExoPlayer playback, and on-device `yt-dlp` + `FFmpeg` processing.
+<br />
+
+**Meso Link** is a native Android app for downloading social media videos and extracting audio tracks from links, built with Kotlin, Jetpack Compose, Media3 ExoPlayer, and `yt-dlp` + `FFmpeg`.
 
 ---
 
-## UI Preview
+## Screenshots
 
 <table>
   <tr>
-    <td align="center" width="25%">
-      <img src="docs/screenshots/home-screen.png" alt="Home Screen" width="200" /><br />
-      <sub><b>Home & Auto-Detect</b></sub>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/home-screen.jpg" alt="Home Screen" width="280" /><br />
+      <sub><b>Home & Auto Platform Detection</b></sub>
     </td>
-    <td align="center" width="25%">
-      <img src="docs/screenshots/download-options.png" alt="Download Options Popup" width="200" /><br />
-      <sub><b>Format & Quality Sheet</b></sub>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/download-options.jpg" alt="Download Options Popup" width="280" /><br />
+      <sub><b>Format, Quality & Save Location Sheet</b></sub>
     </td>
-    <td align="center" width="25%">
-      <img src="docs/screenshots/downloads-progress.png" alt="Downloads Queue & ETA" width="200" /><br />
-      <sub><b>Live Progress & ETA</b></sub>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/downloads-progress.jpg" alt="Downloads Queue & ETA" width="280" /><br />
+      <sub><b>Live Download Progress & Time Left (ETA)</b></sub>
     </td>
-    <td align="center" width="25%">
-      <img src="docs/screenshots/library-player.png" alt="Library & Built-In Player" width="200" /><br />
-      <sub><b>Library & Built-In Player</b></sub>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/library-player.jpg" alt="Library & Built-In Player" width="280" /><br />
+      <sub><b>Separate Video/Audio Library & Built-In Player</b></sub>
     </td>
   </tr>
 </table>
@@ -79,7 +87,7 @@
 
 ## Download & Install
 
-1. Download **`MesoLink-2.1.1-universal.apk`** (`arm64-v8a` & `armeabi-v7a`, Android 7.0+) from the [Releases page](https://github.com/soumen-akash/meso-link/releases/latest).
+1. Download **[MesoLink-2.1.1-universal.apk](https://github.com/soumen-akash/meso-link/releases/download/v2.1.1/MesoLink-2.1.1-universal.apk)** (`arm64-v8a` & `armeabi-v7a`, Android 7.0+) or view all releases on the [Releases page](https://github.com/soumen-akash/meso-link/releases/latest).
 2. Open the APK on your Android device and allow installation from your browser/file manager when prompted.
 
 ---
