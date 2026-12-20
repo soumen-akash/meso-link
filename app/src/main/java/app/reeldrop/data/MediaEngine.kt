@@ -71,10 +71,23 @@ class MediaEngine(private val context: Context) {
             if (_engineState.value == EngineState.READY) return@withLock true
             withContext(Dispatchers.IO) {
                 try {
+                    val appContext = context.applicationContext
                     _engineState.value = EngineState.INITIALIZING
                     _engineError.value = null
-                    YoutubeDL.getInstance().init(context.applicationContext)
-                    FFmpeg.getInstance().init(context.applicationContext)
+                    val baseDir = File(appContext.noBackupFilesDir, "youtubedl-android")
+                    initWithRecovery(
+                        cleanupDirs = listOf(
+                            File(baseDir, "packages/python"),
+                            File(baseDir, "yt-dlp")
+                        )
+                    ) {
+                        YoutubeDL.getInstance().init(appContext)
+                    }
+                    initWithRecovery(
+                        cleanupDirs = listOf(File(baseDir, "packages/ffmpeg"))
+                    ) {
+                        FFmpeg.getInstance().init(appContext)
+                    }
                     _engineState.value = EngineState.READY
                     true
                 } catch (_: Throwable) {
@@ -83,6 +96,15 @@ class MediaEngine(private val context: Context) {
                     false
                 }
             }
+        }
+    }
+
+    private inline fun initWithRecovery(cleanupDirs: List<File>, block: () -> Unit) {
+        try {
+            block()
+        } catch (_: Throwable) {
+            cleanupDirs.forEach { dir -> runCatching { dir.deleteRecursively() } }
+            block()
         }
     }
 

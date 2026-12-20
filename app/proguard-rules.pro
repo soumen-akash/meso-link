@@ -1,8 +1,10 @@
-# Keep youtubedl-android, ffmpeg, and Jackson JSON mapping models
+# Keep youtubedl-android, ffmpeg, Jackson, and Apache Commons (ZipUtils reflection + FileUtils)
 -keepattributes Signature,InnerClasses,EnclosingMethod,*Annotation*
 -keep class com.yausername.youtubedl_android.** { *; }
 -keep class com.yausername.youtubedl_common.** { *; }
 -keep class com.yausername.ffmpeg.** { *; }
+-keep class org.apache.commons.compress.** { *; }
+-keep class org.apache.commons.io.** { *; }
 -keep class com.fasterxml.jackson.** { *; }
 
 # Keep domain models & enums serialized with Gson (preserves saved Library across upgrades)
@@ -22,4 +24,5 @@
 -dontwarn java.awt.**
 -dontwarn javax.naming.**
 -dontwarn org.apache.commons.io.**
+-dontwarn org.apache.commons.compress.**
 -dontwarn org.codehaus.mojo.animal_sniffer.**
