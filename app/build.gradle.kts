@@ -11,22 +11,27 @@ android {
         applicationId = "app.reeldrop"
         minSdk = 24
         targetSdk = 34
-        versionCode = 5
-        versionName = "2.1.1"
-
-        ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
-        }
+        versionCode = 6
+        versionName = "2.2.0"
 
         vectorDrawables {
             useSupportLibrary = true
         }
     }
 
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "armeabi-v7a")
+            isUniversalApk = false
+        }
+    }
+
     buildTypes {
         release {
-            isMinifyEnabled = false
-            isShrinkResources = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             signingConfig = signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),

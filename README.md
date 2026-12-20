@@ -3,8 +3,8 @@
   <h1>Meso Link</h1>
   <p><strong>Modern Android Video & Audio Downloader</strong></p>
   <p>
-    <a href="https://github.com/soumen-akash/meso-link/releases/download/v2.1.1/MesoLink-2.1.1-universal.apk">
-      <img src="https://img.shields.io/badge/Download%20APK-v2.1.1-5B4EFF?style=for-the-badge&logo=android&logoColor=white" alt="Download APK" />
+    <a href="https://github.com/soumen-akash/meso-link/releases/download/v2.2.0/MesoLink-2.2.0-arm64-v8a.apk">
+      <img src="https://img.shields.io/badge/Download%20APK%20(arm64)-v2.2.0%20%C2%B7%2054%20MB-5B4EFF?style=for-the-badge&logo=android&logoColor=white" alt="Download arm64 APK" />
     </a>
     <a href="https://github.com/soumen-akash/meso-link/releases/latest">
       <img src="https://img.shields.io/badge/Releases-Latest-0891B2?style=for-the-badge" alt="Latest Release" />
@@ -87,7 +87,9 @@
 
 ## Download & Install
 
-1. Download **[MesoLink-2.1.1-universal.apk](https://github.com/soumen-akash/meso-link/releases/download/v2.1.1/MesoLink-2.1.1-universal.apk)** (`arm64-v8a` & `armeabi-v7a`, Android 7.0+) or view all releases on the [Releases page](https://github.com/soumen-akash/meso-link/releases/latest).
+1. Download the APK matching your phone from the [Releases page](https://github.com/soumen-akash/meso-link/releases/latest):
+   - **Most Android phones (64-bit, Android 8–15)**: **[MesoLink-2.2.0-arm64-v8a.apk](https://github.com/soumen-akash/meso-link/releases/download/v2.2.0/MesoLink-2.2.0-arm64-v8a.apk)** (`~54 MB`)
+   - **Older 32-bit Android phones**: **[MesoLink-2.2.0-armeabi-v7a.apk](https://github.com/soumen-akash/meso-link/releases/download/v2.2.0/MesoLink-2.2.0-armeabi-v7a.apk)** (`~48 MB`)
 2. Open the APK on your Android device and allow installation from your browser/file manager when prompted.
 
 ---
@@ -109,5 +111,5 @@ Requires **Android SDK 34**, **Java 17+**, and **Gradle 8.7+**:
 gradle :app:testDebugUnitTest :app:assembleRelease
 ```
 
-The universal release APK is generated at:
-`app/build/outputs/apk/release/app-release.apk`
+The split release APKs are generated under:
+`app/build/outputs/apk/release/` (`app-arm64-v8a-release.apk` & `app-armeabi-v7a-release.apk`)
