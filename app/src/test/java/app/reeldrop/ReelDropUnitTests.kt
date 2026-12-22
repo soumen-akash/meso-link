@@ -1,11 +1,15 @@
 package app.reeldrop
 
+import app.reeldrop.data.HttpClientProvider
+import app.reeldrop.data.NewPipeEngine
 import app.reeldrop.data.PlatformDetector
 import app.reeldrop.data.PlatformExtractors
 import app.reeldrop.data.StorageRouter
 import app.reeldrop.data.UrlResolver
 import app.reeldrop.domain.model.MediaFormatters
 import app.reeldrop.domain.model.SocialPlatform
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -263,5 +267,51 @@ class ReelDropUnitTests {
         assertEquals("https://cdn.tiktok.com/hd.mp4", ttParsed.directMediaUrl)
         assertEquals("https://cdn.tiktok.com/audio.mp3", ttParsed.directAudioUrl)
         assertEquals(24L, ttParsed.durationSeconds)
+    }
+
+    @Test
+    fun checksFastHostMatchingAndParallelRace() = runBlocking {
+        assertTrue(NewPipeEngine.supportsUrl("https://www.youtube.com/watch?v=abc", SocialPlatform.YOUTUBE))
+        assertTrue(NewPipeEngine.supportsUrl("https://soundcloud.com/artist/track", SocialPlatform.SOUNDCLOUD))
+        assertFalse(NewPipeEngine.supportsUrl("https://www.snapchat.com/spotlight/123", SocialPlatform.SNAPCHAT))
+        assertFalse(NewPipeEngine.supportsUrl("https://www.instagram.com/reel/abc/", SocialPlatform.INSTAGRAM))
+
+        val startMs = System.currentTimeMillis()
+        val winner = HttpClientProvider.raceFirstNonNull(
+            listOf(
+                { delay(1200); "slow" },
+                { delay(30); "fast" }
+            )
+        )
+        val elapsedMs = System.currentTimeMillis() - startMs
+        assertEquals("fast", winner)
+        assertTrue("Expected fast winner to cancel slow task (< 700ms), took ${elapsedMs}ms", elapsedMs < 700L)
+    }
+
+    @Test
+    fun parsesVxTwitterFallbackPayload() {
+        val vxJson = """
+            {
+              "text": "Sample X Video",
+              "tweetURL": "https://x.com/demo/status/987654",
+              "user_name": "Demo User",
+              "media_extended": [
+                {
+                  "type": "video",
+                  "url": "https://video.twimg.com/ext_tw_video/123/pu/vid/720x1280/clip.mp4",
+                  "thumbnail_url": "https://pbs.twimg.com/media/thumb.jpg",
+                  "duration_millis": 15200
+                }
+              ]
+            }
+        """.trimIndent()
+        val detected = PlatformDetector.detect("https://x.com/demo/status/987654")!!
+        val parsed = PlatformExtractors.parseVxTwitterJson(vxJson, detected.normalizedUrl, detected.normalizedUrl, detected)
+        assertNotNull(parsed)
+        assertEquals("Sample X Video", parsed!!.title)
+        assertEquals("Demo User", parsed.uploader)
+        assertEquals(15L, parsed.durationSeconds)
+        assertEquals(720, parsed.videoOptions.first().height)
+        assertEquals("https://video.twimg.com/ext_tw_video/123/pu/vid/720x1280/clip.mp4", parsed.directMediaUrl)
     }
 }

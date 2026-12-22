@@ -72,11 +72,12 @@ object FFmpegHelper {
         outputFile: File
     ): File = withContext(Dispatchers.IO) {
         val probe = probeFileCodecs(inputFile)
-        if (probe.isAndroidUniversalMp4 && inputFile.extension.equals("mp4", ignoreCase = true)) {
+        // Skip slow CPU transcoding when saving readable MP4 directly; player transcodes on demand if needed.
+        if (probe.isContainerReadable && inputFile.extension.equals("mp4", ignoreCase = true)) {
             return@withContext inputFile
         }
 
-        val ffmpegArgs = if (probe.isContainerReadable && (!probe.hasVideo || probe.isH264) && probe.isAacOrNoAudio) {
+        val ffmpegArgs = if (probe.isContainerReadable) {
             listOf(
                 "-y", "-i", inputFile.absolutePath,
                 "-c", "copy",

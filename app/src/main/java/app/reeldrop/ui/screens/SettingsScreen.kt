@@ -52,6 +52,7 @@ fun SettingsScreen(
     onPickCustomFolder: () -> Unit,
     onToggleAutoClipboard: (Boolean) -> Unit,
     onToggleEmbedArtwork: (Boolean) -> Unit,
+    onToggleInstantDownload: (Boolean) -> Unit,
     onCheckEngineUpdates: () -> Unit,
     onClearStagingCache: () -> Unit
 ) {
@@ -218,6 +219,13 @@ fun SettingsScreen(
                     subtitle = "Save video thumbnail as song cover",
                     checked = settings.embedAudioArtwork,
                     onCheckedChange = onToggleEmbedArtwork
+                )
+
+                ToggleSettingRow(
+                    title = "Instant download",
+                    subtitle = "Save best video right away without popup",
+                    checked = settings.instantDownload,
+                    onCheckedChange = onToggleInstantDownload
                 )
             }
         }

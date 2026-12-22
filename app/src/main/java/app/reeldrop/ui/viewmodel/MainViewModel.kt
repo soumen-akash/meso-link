@@ -119,7 +119,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _clipboardBannerLink.value = null
         _linkInput.value = detected.normalizedUrl
         _detectedLink.value = detected
-        analyzeDetectedLink(detected)
+        if (settings.value.instantDownload) {
+            quickDownloadBest(detected)
+        } else {
+            analyzeDetectedLink(detected)
+        }
     }
 
     fun analyzeCurrentInput() {
@@ -129,7 +133,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         _detectedLink.value = detected
-        analyzeDetectedLink(detected)
+        if (settings.value.instantDownload) {
+            quickDownloadBest(detected)
+        } else {
+            analyzeDetectedLink(detected)
+        }
     }
 
     fun analyzeDetectedLink(detected: DetectedLink) {
@@ -334,6 +342,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setEmbedAudioArtwork(enabled: Boolean) {
         settingsRepo.update { it.copy(embedAudioArtwork = enabled) }
+    }
+
+    fun setInstantDownload(enabled: Boolean) {
+        settingsRepo.update { it.copy(instantDownload = enabled) }
     }
 
     fun checkForEngineUpdates() {

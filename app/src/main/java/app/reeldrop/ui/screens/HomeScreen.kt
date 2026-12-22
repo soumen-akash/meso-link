@@ -98,7 +98,7 @@ fun HomeScreen(
         if (delta > 12 && !isSheetOpen) {
             val detected = PlatformDetector.detect(linkInput)
             if (detected != null) {
-                delay(320)
+                delay(40)
                 if (!isSheetOpen) {
                     onAnalyzeCurrent()
                 }

@@ -236,6 +236,7 @@ class MainActivity : ComponentActivity() {
                                             onPickCustomFolder = { folderPickerLauncher.launch(null) },
                                             onToggleAutoClipboard = viewModel::setAutoDetectClipboard,
                                             onToggleEmbedArtwork = viewModel::setEmbedAudioArtwork,
+                                            onToggleInstantDownload = viewModel::setInstantDownload,
                                             onCheckEngineUpdates = viewModel::checkForEngineUpdates,
                                             onClearStagingCache = viewModel::clearStagingCache
                                         )

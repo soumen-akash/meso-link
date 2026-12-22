@@ -2,17 +2,30 @@ package app.reeldrop.data
 
 import app.reeldrop.domain.model.DownloadStatus
 import app.reeldrop.domain.model.MediaFormatters
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.suspendCancellableCoroutine
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.Cookie
 import okhttp3.CookieJar
+import okhttp3.Dispatcher
 import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.net.URI
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
 
 data class HttpFetchResult(
     val finalUrl: String,
@@ -61,10 +74,31 @@ object HttpClientProvider {
         "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)"
     const val CURL_UA = "curl/8.7.1"
 
-    val client: OkHttpClient by lazy {
+    private val sharedCookieJar = InMemoryCookieJar()
+
+    private fun createDispatcher(): Dispatcher = Dispatcher().apply {
+        maxRequests = 32
+        maxRequestsPerHost = 10
+    }
+
+    val fastMetadataClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .cookieJar(InMemoryCookieJar())
-            .connectTimeout(12, TimeUnit.SECONDS)
+            .dispatcher(createDispatcher())
+            .cookieJar(sharedCookieJar)
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .writeTimeout(5, TimeUnit.SECONDS)
+            .callTimeout(8, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+    }
+
+    val downloadClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .dispatcher(createDispatcher())
+            .cookieJar(sharedCookieJar)
+            .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(25, TimeUnit.SECONDS)
             .writeTimeout(20, TimeUnit.SECONDS)
             .followRedirects(true)
@@ -73,99 +107,159 @@ object HttpClientProvider {
     }
 
     private val noRedirectClient: OkHttpClient by lazy {
-        client.newBuilder()
+        fastMetadataClient.newBuilder()
             .followRedirects(false)
             .followSslRedirects(false)
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(12, TimeUnit.SECONDS)
             .build()
+    }
+
+    fun warmUp() {
+        fastMetadataClient
+        downloadClient
+    }
+
+    suspend fun <T : Any> raceFirstNonNull(tasks: List<suspend () -> T?>): T? {
+        if (tasks.isEmpty()) return null
+        if (tasks.size == 1) return tasks[0]()
+        return coroutineScope {
+            val channel = Channel<T?>(tasks.size)
+            for (task in tasks) {
+                async(Dispatchers.IO) {
+                    val res = runCatching { task() }.getOrElse { err ->
+                        if (err is CancellationException) throw err
+                        null
+                    }
+                    channel.trySend(res)
+                }
+            }
+            var remaining = tasks.size
+            var winner: T? = null
+            while (remaining > 0) {
+                val next = channel.receive()
+                remaining--
+                if (next != null) {
+                    winner = next
+                    break
+                }
+            }
+            coroutineContext.cancelChildren()
+            channel.close()
+            winner
+        }
     }
 
     fun getText(
         url: String,
         userAgent: String = CHROME_UA,
         extraHeaders: Map<String, String> = emptyMap(),
-        maxBytes: Int = 2_800_000,
+        maxBytes: Int = 950_000,
         allowErrorBody: Boolean = false
     ): HttpFetchResult {
-        val reqBuilder = Request.Builder()
-            .url(url)
-            .get()
-            .header("User-Agent", userAgent)
-            .header("Accept", "text/html,application/xhtml+xml,application/json,application/xml;q=0.9,*/*;q=0.8")
-            .header("Accept-Language", "en-US,en;q=0.9")
-
-        extraHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
-
+        val req = buildTextRequest(url, userAgent, extraHeaders)
         return runCatching {
-            client.newCall(reqBuilder.build()).execute().use { resp ->
-                val finalUrl = resp.request.url.toString()
-                val contentType = resp.header("Content-Type").orEmpty().lowercase(Locale.US)
-                val shouldRead = (resp.isSuccessful || allowErrorBody) && isTextualContentType(contentType)
-                val text = if (shouldRead) {
-                    readBoundedText(resp.body?.byteStream(), maxBytes)
-                } else null
-                HttpFetchResult(
-                    finalUrl = finalUrl,
-                    statusCode = resp.code,
-                    body = text,
-                    contentType = contentType
-                )
+            fastMetadataClient.newCall(req).execute().use { resp ->
+                readHttpFetchResult(resp, maxBytes, allowErrorBody)
             }
         }.getOrElse {
             HttpFetchResult(finalUrl = url, statusCode = 0, body = null, contentType = "")
         }
     }
 
-    fun resolveRedirectChain(
+    suspend fun getTextAsync(
+        url: String,
+        userAgent: String = CHROME_UA,
+        extraHeaders: Map<String, String> = emptyMap(),
+        maxBytes: Int = 950_000,
+        allowErrorBody: Boolean = false
+    ): HttpFetchResult = suspendCancellableCoroutine { cont ->
+        val call = fastMetadataClient.newCall(buildTextRequest(url, userAgent, extraHeaders))
+        cont.invokeOnCancellation { runCatching { call.cancel() } }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (cont.isActive) {
+                    cont.resume(HttpFetchResult(finalUrl = url, statusCode = 0, body = null, contentType = ""))
+                }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    val parsed = runCatching {
+                        readHttpFetchResult(resp, maxBytes, allowErrorBody)
+                    }.getOrElse {
+                        HttpFetchResult(finalUrl = url, statusCode = 0, body = null, contentType = "")
+                    }
+                    if (cont.isActive) {
+                        cont.resume(parsed)
+                    }
+                }
+            }
+        })
+    }
+
+    private fun buildTextRequest(
+        url: String,
+        userAgent: String,
+        extraHeaders: Map<String, String>
+    ): Request {
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .get()
+            .header("User-Agent", userAgent)
+            .header("Accept", "text/html,application/xhtml+xml,application/json,application/xml;q=0.9,*/*;q=0.8")
+            .header("Accept-Language", "en-US,en;q=0.9")
+        extraHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
+        return reqBuilder.build()
+    }
+
+    private fun readHttpFetchResult(
+        resp: Response,
+        maxBytes: Int,
+        allowErrorBody: Boolean
+    ): HttpFetchResult {
+        val finalUrl = resp.request.url.toString()
+        val contentType = resp.header("Content-Type").orEmpty().lowercase(Locale.US)
+        val shouldRead = (resp.isSuccessful || allowErrorBody) && isTextualContentType(contentType)
+        val text = if (shouldRead) {
+            readBoundedText(resp.body?.byteStream(), maxBytes)
+        } else null
+        return HttpFetchResult(
+            finalUrl = finalUrl,
+            statusCode = resp.code,
+            body = text,
+            contentType = contentType
+        )
+    }
+
+    fun resolveLocationOnly(
         startUrl: String,
         userAgent: String = CHROME_UA,
-        maxHops: Int = 6,
+        maxHops: Int = 5,
         unwrapRedirect: (String) -> String = { it }
-    ): HttpFetchResult {
+    ): String {
         var current = startUrl
         for (hop in 0 until maxHops) {
-            val stepResult = runCatching {
+            val nextUrl = runCatching {
                 val req = Request.Builder()
                     .url(current)
                     .get()
                     .header("User-Agent", userAgent)
-                    .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-                    .header("Accept-Language", "en-US,en;q=0.9")
+                    .header("Range", "bytes=0-0")
+                    .header("Accept", "text/html,*/*;q=0.8")
                     .build()
 
                 noRedirectClient.newCall(req).execute().use { resp ->
                     val code = resp.code
                     if (code in 300..399) {
-                        val loc = resp.header("Location")
-                        if (!loc.isNullOrBlank()) {
-                            val nextAbs = runCatching { URI(current).resolve(loc).toString() }
-                                .getOrDefault(loc)
-                            val unwrapped = unwrapRedirect(nextAbs)
-                            if (unwrapped.contains("/login", ignoreCase = true)) {
-                                HttpFetchResult(current, code, null, "") to true
-                            } else {
-                                HttpFetchResult(unwrapped, code, null, "") to false
-                            }
-                        } else {
-                            HttpFetchResult(current, code, null, "") to true
-                        }
-                    } else {
-                        val ct = resp.header("Content-Type").orEmpty().lowercase(Locale.US)
-                        val body = if (resp.isSuccessful && isTextualContentType(ct)) {
-                            readBoundedText(resp.body?.byteStream(), 2_800_000)
-                        } else null
-                        HttpFetchResult(resp.request.url.toString(), code, body, ct) to true
-                    }
+                        val loc = resp.header("Location") ?: return@use null
+                        val nextAbs = runCatching { URI(current).resolve(loc).toString() }.getOrDefault(loc)
+                        val unwrapped = unwrapRedirect(nextAbs)
+                        if (unwrapped.contains("/login", ignoreCase = true)) null else unwrapped
+                    } else null
                 }
-            }.getOrNull() ?: return HttpFetchResult(current, 0, null, "")
-
-            if (stepResult.second) {
-                return stepResult.first
-            }
-            current = stepResult.first.finalUrl
+            }.getOrNull() ?: break
+            current = nextUrl
         }
-        return HttpFetchResult(current, 0, null, "")
+        return current
     }
 
     fun downloadFile(
@@ -178,6 +272,56 @@ object HttpClientProvider {
         stageText: String = "Downloading...",
         onProgress: (DownloadProgressUpdate) -> Unit
     ) {
+        downloadFileInternal(
+            streamUrl = streamUrl,
+            targetFile = targetFile,
+            userAgent = userAgent,
+            referer = referer
+        ) { downloaded, totalBytes, speedStr, eta ->
+            val rawFraction = if (totalBytes > 0L) (downloaded.toFloat() / totalBytes).coerceIn(0f, 1f) else 0f
+            val pct = (rangeStartPct + rawFraction * (rangeEndPct - rangeStartPct)).coerceIn(0f, 99f)
+            val sizeStr = if (totalBytes > 0L) {
+                MediaFormatters.formatBytes(totalBytes)
+            } else {
+                MediaFormatters.formatBytes(downloaded)
+            }
+            onProgress(
+                DownloadProgressUpdate(
+                    status = DownloadStatus.DOWNLOADING,
+                    progress = pct,
+                    etaSeconds = eta,
+                    speedText = speedStr,
+                    sizeText = sizeStr,
+                    stageText = stageText
+                )
+            )
+        }
+    }
+
+    fun downloadFileWithByteProgress(
+        streamUrl: String,
+        targetFile: File,
+        userAgent: String = CHROME_UA,
+        referer: String? = null,
+        onBytes: (downloadedBytes: Long, totalBytes: Long) -> Unit
+    ) {
+        downloadFileInternal(
+            streamUrl = streamUrl,
+            targetFile = targetFile,
+            userAgent = userAgent,
+            referer = referer
+        ) { downloaded, totalBytes, _, _ ->
+            onBytes(downloaded, totalBytes)
+        }
+    }
+
+    private fun downloadFileInternal(
+        streamUrl: String,
+        targetFile: File,
+        userAgent: String,
+        referer: String?,
+        onTick: (downloaded: Long, totalBytes: Long, speedStr: String, etaSec: Long) -> Unit
+    ) {
         val reqBuilder = Request.Builder()
             .url(streamUrl)
             .get()
@@ -187,7 +331,7 @@ object HttpClientProvider {
             reqBuilder.header("Referer", referer)
         }
 
-        client.newCall(reqBuilder.build()).execute().use { resp ->
+        downloadClient.newCall(reqBuilder.build()).execute().use { resp ->
             if (!resp.isSuccessful) {
                 throw MediaAnalysisException("Couldn't download this video (HTTP ${resp.code}).")
             }
@@ -199,7 +343,7 @@ object HttpClientProvider {
 
             body.byteStream().use { input ->
                 FileOutputStream(targetFile).use { out ->
-                    val buf = ByteArray(64 * 1024)
+                    val buf = ByteArray(128 * 1024)
                     while (true) {
                         val read = input.read(buf)
                         if (read <= 0) break
@@ -207,7 +351,7 @@ object HttpClientProvider {
                         downloaded += read
 
                         val now = System.currentTimeMillis()
-                        if (now - lastNotify >= 250L) {
+                        if (now - lastNotify >= 220L) {
                             lastNotify = now
                             val elapsedSec = ((now - startTime) / 1000.0).coerceAtLeast(0.2)
                             val bytesPerSec = downloaded / elapsedSec
@@ -217,31 +361,16 @@ object HttpClientProvider {
                             } else {
                                 String.format(Locale.US, "%.0f KB/s", bytesPerSec / 1024.0)
                             }
-                            val rawFraction = if (totalBytes > 0L) (downloaded.toFloat() / totalBytes).coerceIn(0f, 1f) else 0f
-                            val pct = (rangeStartPct + rawFraction * (rangeEndPct - rangeStartPct)).coerceIn(0f, 99f)
                             val eta = if (totalBytes > 0L && bytesPerSec > 100.0) {
                                 ((totalBytes - downloaded) / bytesPerSec).toLong().coerceAtLeast(0L)
                             } else -1L
-                            val sizeStr = if (totalBytes > 0L) {
-                                MediaFormatters.formatBytes(totalBytes)
-                            } else {
-                                MediaFormatters.formatBytes(downloaded)
-                            }
-                            onProgress(
-                                DownloadProgressUpdate(
-                                    status = DownloadStatus.DOWNLOADING,
-                                    progress = pct,
-                                    etaSeconds = eta,
-                                    speedText = speedStr,
-                                    sizeText = sizeStr,
-                                    stageText = stageText
-                                )
-                            )
+                            onTick(downloaded, totalBytes, speedStr, eta)
                         }
                     }
                     out.flush()
                 }
             }
+            onTick(downloaded, totalBytes, "", 0L)
         }
     }
 
@@ -257,7 +386,7 @@ object HttpClientProvider {
         if (stream == null) return null
         return stream.bufferedReader(Charsets.UTF_8).use { reader ->
             val sb = StringBuilder()
-            val buf = CharArray(16 * 1024)
+            val buf = CharArray(32 * 1024)
             var total = 0
             while (true) {
                 val n = reader.read(buf)

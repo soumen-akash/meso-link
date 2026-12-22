@@ -22,7 +22,12 @@ import com.yausername.youtubedl_android.YoutubeDLRequest
 import com.yausername.youtubedl_android.mapper.VideoFormat
 import com.yausername.youtubedl_android.mapper.VideoInfo
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -31,6 +36,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 class MediaAnalysisException(
     override val message: String
@@ -52,11 +59,10 @@ private data class CachedAnalysis(
 
 class MediaEngine(private val context: Context) {
 
+    private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val initMutex = Mutex()
     private val analysisCache = LruCache<String, CachedAnalysis>(24)
-
-    @Volatile
-    private var sessionAutoUpdatedYtDlp = false
+    private val inFlightAnalyses = ConcurrentHashMap<String, Deferred<MediaAnalysis>>()
 
     private val _engineState = MutableStateFlow(EngineState.INITIALIZING)
     val engineState: StateFlow<EngineState> = _engineState.asStateFlow()
@@ -69,6 +75,8 @@ class MediaEngine(private val context: Context) {
 
     companion object {
         private const val BUNDLED_YTDLP_STAMP = "${BuildConfig.VERSION_CODE}_2026.12.12"
+        private const val CACHE_TTL_MS = 5 * 60 * 1000L
+        private const val AUTO_UPDATE_INTERVAL_MS = 48 * 60 * 60 * 1000L
     }
 
     suspend fun ensureInitialized(): Boolean {
@@ -102,6 +110,23 @@ class MediaEngine(private val context: Context) {
                     _engineState.value = EngineState.ERROR
                     false
                 }
+            }
+        }
+    }
+
+    suspend fun maybeRefreshYtDlpQuietly() {
+        withContext(Dispatchers.IO) {
+            if (!ensureInitialized()) return@withContext
+            val prefs = context.getSharedPreferences("reeldrop_engine_meta", Context.MODE_PRIVATE)
+            val lastCheck = prefs.getLong("last_ytdlp_bg_check", 0L)
+            val now = System.currentTimeMillis()
+            if (now - lastCheck < AUTO_UPDATE_INTERVAL_MS) return@withContext
+            prefs.edit().putLong("last_ytdlp_bg_check", now).apply()
+            runCatching {
+                YoutubeDL.getInstance().updateYoutubeDL(
+                    context.applicationContext,
+                    YoutubeDL.UpdateChannel.STABLE
+                )
             }
         }
     }
@@ -147,14 +172,27 @@ class MediaEngine(private val context: Context) {
         }
     }
 
-    suspend fun analyzeUrl(detected: DetectedLink): MediaAnalysis = withContext(Dispatchers.IO) {
+    suspend fun analyzeUrl(detected: DetectedLink): MediaAnalysis {
         val quickKey = UrlResolver.canonicalizeQuick(detected.normalizedUrl)
         analysisCache.get(quickKey)?.let { cached ->
-            if (System.currentTimeMillis() - cached.timestampMillis < 5 * 60 * 1000L) {
-                return@withContext cached.analysis
+            if (System.currentTimeMillis() - cached.timestampMillis < CACHE_TTL_MS) {
+                return cached.analysis
             }
         }
 
+        val deferred = inFlightAnalyses.computeIfAbsent(quickKey) {
+            engineScope.async {
+                try {
+                    performAnalysis(detected, quickKey)
+                } finally {
+                    inFlightAnalyses.remove(quickKey)
+                }
+            }
+        }
+        return deferred.await()
+    }
+
+    private suspend fun performAnalysis(detected: DetectedLink, quickKey: String): MediaAnalysis {
         var resolvedUrl = quickKey
         var finalDetected = detected.copy(normalizedUrl = resolvedUrl)
 
@@ -162,26 +200,26 @@ class MediaEngine(private val context: Context) {
         if (NewPipeEngine.supportsUrl(resolvedUrl, finalDetected.platform)) {
             val npResult = NewPipeEngine.analyze(resolvedUrl, finalDetected)
             if (npResult != null && npResult.videoOptions.isNotEmpty()) {
-                return@withContext npResult.also {
+                return npResult.also {
                     analysisCache.put(quickKey, CachedAnalysis(it, System.currentTimeMillis()))
                 }
             }
         }
 
-        // Stage 1B: Fast native platform extractors (Snapchat JSON-LD/WhatsApp UA, TikTok, FxTwitter, Instagram, Threads, Facebook, Pinterest, Web)
+        // Stage 1B: Concurrent native platform extractors (Snapchat, TikTok, X, Instagram, Threads, Facebook, Pinterest, Web)
         if (finalDetected.platform != SocialPlatform.YOUTUBE) {
             val resolution = UrlResolver.resolveAndTryDirect(detected)
             resolvedUrl = resolution.resolvedUrl
             finalDetected = PlatformDetector.detect(resolvedUrl) ?: finalDetected.copy(normalizedUrl = resolvedUrl)
 
             if (resolution.directAnalysis != null) {
-                return@withContext resolution.directAnalysis.also {
+                return resolution.directAnalysis.also {
                     analysisCache.put(quickKey, CachedAnalysis(it, System.currentTimeMillis()))
                 }
             }
         }
 
-        // Stage 2: yt-dlp extraction waterfall (updated 2026.12.12 binary)
+        // Stage 2: Fast yt-dlp waterfall
         if (!ensureInitialized()) {
             throw MediaAnalysisException(_engineError.value ?: "Downloader is getting ready. Try again in a moment.")
         }
@@ -194,54 +232,33 @@ class MediaEngine(private val context: Context) {
         }.onFailure { lastErrorMsg = it.message }.getOrNull()
 
         if (info1 != null && !info1.formats.isNullOrEmpty()) {
-            return@withContext mapVideoInfo(info1, detected.normalizedUrl, resolvedUrl, finalDetected).also {
+            return mapVideoInfo(info1, detected.normalizedUrl, resolvedUrl, finalDetected).also {
                 analysisCache.put(quickKey, CachedAnalysis(it, System.currentTimeMillis()))
             }
         }
 
-        val fallbackUrl = if (resolvedUrl != detected.normalizedUrl) detected.normalizedUrl else resolvedUrl
-        val fallbackUa = when (finalDetected.platform) {
-            SocialPlatform.SNAPCHAT -> HttpClientProvider.WHATSAPP_UA
-            SocialPlatform.YOUTUBE -> null
-            else -> HttpClientProvider.CHROME_UA
-        }
-        val info2 = runCatching {
-            val req = buildFastInfoRequest(
-                url = fallbackUrl,
-                platform = finalDetected.platform,
-                skipYoutubeHls = false,
-                userAgentOverride = fallbackUa
-            )
-            YoutubeDL.getInstance().getInfo(req)
-        }.onFailure { lastErrorMsg = it.message }.getOrNull()
-
-        if (info2 != null && (!info2.formats.isNullOrEmpty() || !info2.url.isNullOrBlank())) {
-            return@withContext mapVideoInfo(info2, detected.normalizedUrl, resolvedUrl, finalDetected).also {
-                analysisCache.put(quickKey, CachedAnalysis(it, System.currentTimeMillis()))
+        val shouldSkipRetry = isNetworkTimeoutError(lastErrorMsg) ||
+            lastErrorMsg?.contains("unsupported url", ignoreCase = true) == true
+        if (!shouldSkipRetry) {
+            val fallbackUrl = if (resolvedUrl != detected.normalizedUrl) detected.normalizedUrl else resolvedUrl
+            val fallbackUa = when (finalDetected.platform) {
+                SocialPlatform.SNAPCHAT -> HttpClientProvider.WHATSAPP_UA
+                SocialPlatform.YOUTUBE -> null
+                else -> HttpClientProvider.CHROME_UA
             }
-        }
+            val info2 = runCatching {
+                val req = buildFastInfoRequest(
+                    url = fallbackUrl,
+                    platform = finalDetected.platform,
+                    skipYoutubeHls = false,
+                    userAgentOverride = fallbackUa
+                )
+                YoutubeDL.getInstance().getInfo(req)
+            }.onFailure { lastErrorMsg = it.message }.getOrNull()
 
-        // Stage 3: Auto-refresh yt-dlp once per session on extractor errors (avoid if offline timeout)
-        val shouldTryAutoUpdate = !sessionAutoUpdatedYtDlp && !isNetworkTimeoutError(lastErrorMsg)
-        if (shouldTryAutoUpdate) {
-            sessionAutoUpdatedYtDlp = true
-            val updated = runCatching {
-                YoutubeDL.getInstance().updateYoutubeDL(
-                    context.applicationContext,
-                    YoutubeDL.UpdateChannel.STABLE
-                ) == YoutubeDL.UpdateStatus.DONE
-            }.getOrDefault(false)
-
-            if (updated) {
-                val info3 = runCatching {
-                    val req = buildFastInfoRequest(fallbackUrl, finalDetected.platform, skipYoutubeHls = false, userAgentOverride = fallbackUa)
-                    YoutubeDL.getInstance().getInfo(req)
-                }.onFailure { lastErrorMsg = it.message }.getOrNull()
-
-                if (info3 != null && (!info3.formats.isNullOrEmpty() || !info3.url.isNullOrBlank())) {
-                    return@withContext mapVideoInfo(info3, detected.normalizedUrl, resolvedUrl, finalDetected).also {
-                        analysisCache.put(quickKey, CachedAnalysis(it, System.currentTimeMillis()))
-                    }
+            if (info2 != null && (!info2.formats.isNullOrEmpty() || !info2.url.isNullOrBlank())) {
+                return mapVideoInfo(info2, detected.normalizedUrl, resolvedUrl, finalDetected).also {
+                    analysisCache.put(quickKey, CachedAnalysis(it, System.currentTimeMillis()))
                 }
             }
         }
@@ -260,9 +277,9 @@ class MediaEngine(private val context: Context) {
             addOption("--no-playlist")
             addOption("--no-warnings")
             addOption("--no-check-formats")
-            addOption("--socket-timeout", "10")
-            addOption("--retries", "1")
-            addOption("--extractor-retries", "1")
+            addOption("--socket-timeout", "7")
+            addOption("--retries", "0")
+            addOption("--extractor-retries", "0")
             addOption("--geo-bypass")
             if (platform == SocialPlatform.YOUTUBE && skipYoutubeHls) {
                 addOption("--extractor-args", "youtube:skip=hls,translated_subs")
@@ -394,10 +411,6 @@ class MediaEngine(private val context: Context) {
         customFolderName: String?,
         onProgress: (DownloadProgressUpdate) -> Unit
     ): MediaLibraryItem = withContext(Dispatchers.IO) {
-        if (!ensureInitialized()) {
-            throw MediaAnalysisException(_engineError.value ?: "Downloader is not ready yet")
-        }
-
         val stagingDir = File(context.cacheDir, "staging/${task.id}").apply {
             if (exists()) deleteRecursively()
             mkdirs()
@@ -415,39 +428,7 @@ class MediaEngine(private val context: Context) {
                 )
             )
 
-            var effectiveTask = task
-            if (effectiveTask.directMediaUrl.isNullOrBlank()) {
-                val detectedLink = PlatformDetector.detect(effectiveTask.url)
-                if (detectedLink != null) {
-                    if (NewPipeEngine.supportsUrl(effectiveTask.url, effectiveTask.platform)) {
-                        val np = NewPipeEngine.analyze(effectiveTask.url, detectedLink)
-                        val npBest = np?.videoOptions?.firstOrNull()
-                        if (np != null) {
-                            effectiveTask = effectiveTask.copy(
-                                url = np.resolvedUrl,
-                                directMediaUrl = if (effectiveTask.mediaKind == MediaKind.AUDIO) (np.directAudioUrl ?: npBest?.directUrl) else npBest?.directUrl,
-                                directAudioUrl = if (effectiveTask.mediaKind == MediaKind.VIDEO) npBest?.directAudioUrl else null,
-                                title = if (effectiveTask.title.startsWith(effectiveTask.platform.displayName)) np.title else effectiveTask.title,
-                                thumbnailUrl = effectiveTask.thumbnailUrl ?: np.thumbnailUrl,
-                                durationSeconds = if (effectiveTask.durationSeconds > 0L) effectiveTask.durationSeconds else np.durationSeconds
-                            )
-                        }
-                    } else {
-                        val resolution = UrlResolver.resolveAndTryDirect(detectedLink)
-                        val resolvedDirect = resolution.directAnalysis?.directMediaUrl
-                        effectiveTask = effectiveTask.copy(
-                            url = resolution.resolvedUrl,
-                            directMediaUrl = if (effectiveTask.mediaKind == MediaKind.AUDIO) {
-                                resolution.directAnalysis?.directAudioUrl ?: resolvedDirect
-                            } else resolvedDirect,
-                            title = resolution.directAnalysis?.title?.takeIf { effectiveTask.title.startsWith(effectiveTask.platform.displayName) }
-                                ?: effectiveTask.title,
-                            thumbnailUrl = effectiveTask.thumbnailUrl ?: resolution.directAnalysis?.thumbnailUrl,
-                            durationSeconds = if (effectiveTask.durationSeconds > 0L) effectiveTask.durationSeconds else (resolution.directAnalysis?.durationSeconds ?: 0L)
-                        )
-                    }
-                }
-            }
+            var effectiveTask = resolveTaskMediaIfMissing(task)
 
             val directUrl = effectiveTask.directMediaUrl
             val canDownloadDirect = !directUrl.isNullOrBlank() && !PlatformExtractors.isStreamManifestUrl(directUrl)
@@ -457,25 +438,36 @@ class MediaEngine(private val context: Context) {
                     downloadDirectAndProcess(effectiveTask, directUrl!!, stagingDir, onProgress)
                 }.getOrElse { err ->
                     if (err is CancellationException) throw err
+                    requireNativeEngine()
                     executeWithYtDlp(effectiveTask, stagingDir, onProgress)
                 }
             } else {
+                requireNativeEngine()
                 executeWithYtDlp(effectiveTask, stagingDir, onProgress)
             }
 
-            val finalFile = if (effectiveTask.mediaKind == MediaKind.VIDEO && effectiveTask.containerExt.equals("mp4", ignoreCase = true)) {
-                onProgress(
-                    DownloadProgressUpdate(
-                        status = DownloadStatus.PROCESSING,
-                        progress = 99f,
-                        etaSeconds = 0L,
-                        speedText = "",
-                        sizeText = "",
-                        stageText = "Optimizing video..."
+            val finalFile = if (
+                effectiveTask.mediaKind == MediaKind.VIDEO &&
+                effectiveTask.containerExt.equals("mp4", ignoreCase = true)
+            ) {
+                val probe = FFmpegHelper.probeFileCodecs(produced)
+                if (probe.isContainerReadable && produced.extension.equals("mp4", ignoreCase = true)) {
+                    produced
+                } else {
+                    requireNativeEngine()
+                    onProgress(
+                        DownloadProgressUpdate(
+                            status = DownloadStatus.PROCESSING,
+                            progress = 99f,
+                            etaSeconds = 0L,
+                            speedText = "",
+                            sizeText = "",
+                            stageText = "Preparing video..."
+                        )
                     )
-                )
-                val compatOut = File(stagingDir, "compat_output.mp4")
-                FFmpegHelper.ensureUniversalMp4(context, produced, compatOut)
+                    val compatOut = File(stagingDir, "compat_output.mp4")
+                    FFmpegHelper.ensureUniversalMp4(context, produced, compatOut)
+                }
             } else {
                 produced
             }
@@ -520,6 +512,67 @@ class MediaEngine(private val context: Context) {
         }
     }
 
+    private suspend fun resolveTaskMediaIfMissing(task: DownloadTask): DownloadTask {
+        if (!task.directMediaUrl.isNullOrBlank()) return task
+        val quickKey = UrlResolver.canonicalizeQuick(task.url)
+
+        // Reuse cached or already-running analysis instead of duplicating network scrapes
+        val readyAnalysis = analysisCache.get(quickKey)
+            ?.takeIf { System.currentTimeMillis() - it.timestampMillis < CACHE_TTL_MS }
+            ?.analysis
+            ?: inFlightAnalyses[quickKey]?.let { inflight -> runCatching { inflight.await() }.getOrNull() }
+
+        if (readyAnalysis != null) {
+            val bestOpt = readyAnalysis.videoOptions.firstOrNull()
+            return task.copy(
+                url = readyAnalysis.resolvedUrl,
+                directMediaUrl = if (task.mediaKind == MediaKind.AUDIO) {
+                    readyAnalysis.directAudioUrl ?: readyAnalysis.directMediaUrl
+                } else {
+                    bestOpt?.directUrl ?: readyAnalysis.directMediaUrl
+                },
+                directAudioUrl = if (task.mediaKind == MediaKind.VIDEO) bestOpt?.directAudioUrl else null,
+                title = if (task.title.startsWith(task.platform.displayName)) readyAnalysis.title else task.title,
+                uploader = if (task.uploader == task.platform.displayName) readyAnalysis.uploader else task.uploader,
+                thumbnailUrl = task.thumbnailUrl ?: readyAnalysis.thumbnailUrl,
+                durationSeconds = if (task.durationSeconds > 0L) task.durationSeconds else readyAnalysis.durationSeconds
+            )
+        }
+
+        val detectedLink = PlatformDetector.detect(task.url) ?: return task
+        if (NewPipeEngine.supportsUrl(task.url, task.platform)) {
+            val np = NewPipeEngine.analyze(task.url, detectedLink) ?: return task
+            val npBest = np.videoOptions.firstOrNull()
+            return task.copy(
+                url = np.resolvedUrl,
+                directMediaUrl = if (task.mediaKind == MediaKind.AUDIO) (np.directAudioUrl ?: npBest?.directUrl) else npBest?.directUrl,
+                directAudioUrl = if (task.mediaKind == MediaKind.VIDEO) npBest?.directAudioUrl else null,
+                title = if (task.title.startsWith(task.platform.displayName)) np.title else task.title,
+                thumbnailUrl = task.thumbnailUrl ?: np.thumbnailUrl,
+                durationSeconds = if (task.durationSeconds > 0L) task.durationSeconds else np.durationSeconds
+            )
+        }
+
+        val resolution = UrlResolver.resolveAndTryDirect(detectedLink)
+        val resolvedDirect = resolution.directAnalysis?.directMediaUrl
+        return task.copy(
+            url = resolution.resolvedUrl,
+            directMediaUrl = if (task.mediaKind == MediaKind.AUDIO) {
+                resolution.directAnalysis?.directAudioUrl ?: resolvedDirect
+            } else resolvedDirect,
+            title = resolution.directAnalysis?.title?.takeIf { task.title.startsWith(task.platform.displayName) }
+                ?: task.title,
+            thumbnailUrl = task.thumbnailUrl ?: resolution.directAnalysis?.thumbnailUrl,
+            durationSeconds = if (task.durationSeconds > 0L) task.durationSeconds else (resolution.directAnalysis?.durationSeconds ?: 0L)
+        )
+    }
+
+    private suspend fun requireNativeEngine() {
+        if (!ensureInitialized()) {
+            throw MediaAnalysisException(_engineError.value ?: "Downloader is not ready yet")
+        }
+    }
+
     private suspend fun downloadDirectAndProcess(
         task: DownloadTask,
         directUrl: String,
@@ -544,6 +597,7 @@ class MediaEngine(private val context: Context) {
                 rangeEndPct = 95f,
                 onProgress = onProgress
             )
+            requireNativeEngine()
             onProgress(
                 DownloadProgressUpdate(
                     status = DownloadStatus.PROCESSING,
@@ -568,24 +622,15 @@ class MediaEngine(private val context: Context) {
         if (!splitAudioUrl.isNullOrBlank()) {
             val rawVideo = File(stagingDir, "video_stream.tmp")
             val rawAudio = File(stagingDir, "audio_stream.tmp")
-            HttpClientProvider.downloadFile(
-                streamUrl = directUrl,
-                targetFile = rawVideo,
+            downloadVideoAndAudioInParallel(
+                videoUrl = directUrl,
+                videoFile = rawVideo,
+                audioUrl = splitAudioUrl,
+                audioFile = rawAudio,
                 referer = referer,
-                rangeStartPct = 0f,
-                rangeEndPct = 80f,
-                stageText = "Downloading video...",
                 onProgress = onProgress
             )
-            HttpClientProvider.downloadFile(
-                streamUrl = splitAudioUrl,
-                targetFile = rawAudio,
-                referer = referer,
-                rangeStartPct = 80f,
-                rangeEndPct = 95f,
-                stageText = "Downloading audio...",
-                onProgress = onProgress
-            )
+            requireNativeEngine()
             onProgress(
                 DownloadProgressUpdate(
                     status = DownloadStatus.PROCESSING,
@@ -593,7 +638,7 @@ class MediaEngine(private val context: Context) {
                     etaSeconds = 0L,
                     speedText = "",
                     sizeText = "",
-                    stageText = "Combining tracks..."
+                    stageText = "Saving video..."
                 )
             )
             val ext = VideoContainer.entries
@@ -609,10 +654,77 @@ class MediaEngine(private val context: Context) {
             targetFile = rawDirect,
             referer = referer,
             rangeStartPct = 0f,
-            rangeEndPct = 98f,
+            rangeEndPct = 99f,
             onProgress = onProgress
         )
         return rawDirect
+    }
+
+    private suspend fun downloadVideoAndAudioInParallel(
+        videoUrl: String,
+        videoFile: File,
+        audioUrl: String,
+        audioFile: File,
+        referer: String?,
+        onProgress: (DownloadProgressUpdate) -> Unit
+    ) = coroutineScope {
+        val videoDone = AtomicLong(0L)
+        val videoTotal = AtomicLong(0L)
+        val audioDone = AtomicLong(0L)
+        val audioTotal = AtomicLong(0L)
+        val startMs = System.currentTimeMillis()
+        val lastUiMs = AtomicLong(0L)
+
+        fun reportCombined(force: Boolean = false) {
+            val now = System.currentTimeMillis()
+            if (!force && now - lastUiMs.get() < 220L) return
+            lastUiMs.set(now)
+
+            val done = videoDone.get() + audioDone.get()
+            val vT = videoTotal.get().coerceAtLeast(0L)
+            val aT = audioTotal.get().coerceAtLeast(0L)
+            val total = if (vT > 0L && aT > 0L) vT + aT else vT.coerceAtLeast(aT)
+            val elapsedSec = ((now - startMs) / 1000.0).coerceAtLeast(0.2)
+            val bps = done / elapsedSec
+            val speedMb = bps / (1024.0 * 1024.0)
+            val speedStr = if (speedMb >= 1.0) {
+                String.format(Locale.US, "%.1f MB/s", speedMb)
+            } else {
+                String.format(Locale.US, "%.0f KB/s", bps / 1024.0)
+            }
+            val pct = if (total > 0L) (done * 95f / total).coerceIn(0f, 95f) else 0f
+            val eta = if (total > 0L && bps > 100.0) ((total - done) / bps).toLong().coerceAtLeast(0L) else -1L
+            val sizeStr = if (total > 0L) MediaFormatters.formatBytes(total) else MediaFormatters.formatBytes(done)
+
+            onProgress(
+                DownloadProgressUpdate(
+                    status = DownloadStatus.DOWNLOADING,
+                    progress = pct,
+                    etaSeconds = eta,
+                    speedText = speedStr,
+                    sizeText = sizeStr,
+                    stageText = "Downloading..."
+                )
+            )
+        }
+
+        val vJob = async(Dispatchers.IO) {
+            HttpClientProvider.downloadFileWithByteProgress(videoUrl, videoFile, referer = referer) { d, t ->
+                videoDone.set(d)
+                if (t > 0L) videoTotal.set(t)
+                reportCombined()
+            }
+        }
+        val aJob = async(Dispatchers.IO) {
+            HttpClientProvider.downloadFileWithByteProgress(audioUrl, audioFile, referer = referer) { d, t ->
+                audioDone.set(d)
+                if (t > 0L) audioTotal.set(t)
+                reportCombined()
+            }
+        }
+        vJob.await()
+        aJob.await()
+        reportCombined(force = true)
     }
 
     private fun executeWithYtDlp(
@@ -626,9 +738,9 @@ class MediaEngine(private val context: Context) {
             addOption("--no-playlist")
             addOption("--no-warnings")
             addOption("--newline")
-            addOption("--socket-timeout", "18")
-            addOption("--retries", "3")
-            addOption("--fragment-retries", "3")
+            addOption("--socket-timeout", "12")
+            addOption("--retries", "2")
+            addOption("--fragment-retries", "2")
             addOption("--geo-bypass")
             addOption("-o", "${stagingDir.absolutePath}/output.%(ext)s")
         }

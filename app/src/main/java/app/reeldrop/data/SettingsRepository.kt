@@ -24,7 +24,8 @@ class SettingsRepository(context: Context) {
             customTreeUri = prefs.getString("custom_tree_uri", null),
             customFolderName = prefs.getString("custom_folder_name", null),
             autoDetectClipboard = prefs.getBoolean("auto_clipboard", true),
-            embedAudioArtwork = prefs.getBoolean("embed_artwork", true)
+            embedAudioArtwork = prefs.getBoolean("embed_artwork", true),
+            instantDownload = prefs.getBoolean("instant_download", false)
         )
     }
 
@@ -38,6 +39,7 @@ class SettingsRepository(context: Context) {
             .putString("custom_folder_name", next.customFolderName)
             .putBoolean("auto_clipboard", next.autoDetectClipboard)
             .putBoolean("embed_artwork", next.embedAudioArtwork)
+            .putBoolean("instant_download", next.instantDownload)
             .apply()
     }
 }

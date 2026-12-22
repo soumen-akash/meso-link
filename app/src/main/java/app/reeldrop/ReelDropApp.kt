@@ -5,9 +5,11 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.os.Build
 import app.reeldrop.data.DownloadQueueManager
+import app.reeldrop.data.HttpClientProvider
 import app.reeldrop.data.LibraryRepository
 import app.reeldrop.data.MediaBitmapLoader
 import app.reeldrop.data.MediaEngine
+import app.reeldrop.data.NewPipeEngine
 import app.reeldrop.data.SettingsRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -41,9 +43,12 @@ class ReelDropApp : Application() {
             settingsRepository = settingsRepository
         )
 
-        appScope.launch {
-            mediaEngine.ensureInitialized()
+        appScope.launch(Dispatchers.IO) {
+            HttpClientProvider.warmUp()
+            NewPipeEngine.warmUp()
             libraryRepository.removeMissingEntries()
+            mediaEngine.ensureInitialized()
+            mediaEngine.maybeRefreshYtDlpQuietly()
         }
     }
 

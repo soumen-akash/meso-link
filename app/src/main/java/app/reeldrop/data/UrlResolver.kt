@@ -82,39 +82,46 @@ object UrlResolver {
 
     suspend fun resolveAndTryDirect(detected: DetectedLink): UrlResolutionResult = withContext(Dispatchers.IO) {
         val startUrl = canonicalizeQuick(detected.normalizedUrl)
-        val preferredUa = if (detected.platform == SocialPlatform.SNAPCHAT) {
-            HttpClientProvider.WHATSAPP_UA
-        } else {
-            HttpClientProvider.CHROME_UA
-        }
-
-        val fetchOutcome = HttpClientProvider.resolveRedirectChain(
-            startUrl = startUrl,
-            userAgent = preferredUa,
-            unwrapRedirect = ::unwrapRedirectParam
-        )
-
-        val finalUrl = canonicalizeQuick(fetchOutcome.finalUrl)
-        val html = fetchOutcome.body
-
-        val canonicalFromHtml = if (!html.isNullOrBlank()) {
-            extractCanonicalVideoUrl(html, detected.platform)
-        } else null
-
-        val bestUrl = canonicalFromHtml ?: finalUrl
-        val detectedBest = PlatformDetector.detect(bestUrl) ?: detected.copy(normalizedUrl = bestUrl)
+        val resolvedUrl = resolveShortLinkIfNeeded(startUrl, detected.platform)
+        val detectedBest = PlatformDetector.detect(resolvedUrl) ?: detected.copy(normalizedUrl = resolvedUrl)
 
         val directAnalysis = PlatformExtractors.extractForPlatform(
             rawUrl = detected.normalizedUrl,
-            resolvedUrl = bestUrl,
-            html = html,
+            resolvedUrl = resolvedUrl,
             detected = detectedBest
         )
 
         UrlResolutionResult(
-            resolvedUrl = bestUrl,
+            resolvedUrl = directAnalysis?.resolvedUrl ?: resolvedUrl,
             directAnalysis = directAnalysis
         )
+    }
+
+    private fun resolveShortLinkIfNeeded(url: String, platform: SocialPlatform): String {
+        val lower = url.lowercase(Locale.US)
+        val isShortOrRedirect = when (platform) {
+            SocialPlatform.SNAPCHAT -> "t.snapchat.com" in lower || "story.snapchat.com/s/" in lower
+            SocialPlatform.X_TWITTER -> "t.co/" in lower
+            SocialPlatform.FACEBOOK -> "fb.watch" in lower || "/share/" in lower || "fb.gg" in lower || "fb.com" in lower
+            SocialPlatform.INSTAGRAM -> "/share/" in lower || "instagr.am" in lower
+            SocialPlatform.PINTEREST -> "pin.it" in lower
+            SocialPlatform.REDDIT -> "redd.it" in lower || "/s/" in lower
+            SocialPlatform.TIKTOK -> false // TikWM resolves vm/vt short links directly in parallel
+            else -> false
+        }
+        if (!isShortOrRedirect) return url
+
+        val ua = if (platform == SocialPlatform.SNAPCHAT) {
+            HttpClientProvider.WHATSAPP_UA
+        } else {
+            HttpClientProvider.CHROME_UA
+        }
+        val traced = HttpClientProvider.resolveLocationOnly(
+            startUrl = url,
+            userAgent = ua,
+            unwrapRedirect = ::unwrapRedirectParam
+        )
+        return canonicalizeQuick(traced)
     }
 
     internal fun extractCanonicalVideoUrl(html: String, platform: SocialPlatform): String? {

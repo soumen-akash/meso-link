@@ -189,7 +189,8 @@ data class AppSettings(
     val customTreeUri: String? = null,
     val customFolderName: String? = null,
     val autoDetectClipboard: Boolean = true,
-    val embedAudioArtwork: Boolean = true
+    val embedAudioArtwork: Boolean = true,
+    val instantDownload: Boolean = false
 )
 
 enum class EngineState {

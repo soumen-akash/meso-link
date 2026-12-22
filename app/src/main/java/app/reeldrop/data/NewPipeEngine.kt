@@ -52,7 +52,7 @@ private class OkHttpNewPipeDownloader : Downloader() {
             .method(method, body)
             .build()
 
-        HttpClientProvider.client.newCall(okReq).execute().use { resp ->
+        HttpClientProvider.fastMetadataClient.newCall(okReq).execute().use { resp ->
             val responseBody = resp.body?.string().orEmpty()
             return Response(
                 resp.code,
@@ -70,6 +70,10 @@ object NewPipeEngine {
     @Volatile
     private var initialized = false
 
+    fun warmUp() {
+        runCatching { ensureInit() }
+    }
+
     private fun ensureInit() {
         if (initialized) return
         synchronized(this) {
@@ -82,10 +86,9 @@ object NewPipeEngine {
 
     fun supportsUrl(url: String, platform: SocialPlatform): Boolean {
         if (platform == SocialPlatform.YOUTUBE || platform == SocialPlatform.SOUNDCLOUD) return true
-        return runCatching {
-            ensureInit()
-            NewPipe.getServiceByUrl(url) != null
-        }.getOrDefault(false)
+        if (platform != SocialPlatform.WEB) return false
+        val host = runCatching { java.net.URI(url).host?.lowercase(java.util.Locale.US) }.getOrNull().orEmpty()
+        return "bandcamp.com" in host || "media.ccc.de" in host || "peertube" in host || "framatube.org" in host
     }
 
     suspend fun analyze(url: String, detected: DetectedLink): MediaAnalysis? = withContext(Dispatchers.IO) {

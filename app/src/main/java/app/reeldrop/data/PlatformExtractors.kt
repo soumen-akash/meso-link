@@ -5,7 +5,6 @@ import app.reeldrop.domain.model.MediaAnalysis
 import app.reeldrop.domain.model.SocialPlatform
 import app.reeldrop.domain.model.VideoQualityOption
 import com.google.gson.JsonElement
-import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
@@ -31,73 +30,283 @@ internal object PlatformExtractors {
         RegexOption.IGNORE_CASE
     )
 
-    fun extractForPlatform(
+    suspend fun extractForPlatform(
         rawUrl: String,
         resolvedUrl: String,
-        html: String?,
         detected: DetectedLink
     ): MediaAnalysis? {
         return when (detected.platform) {
-            SocialPlatform.SNAPCHAT -> extractSnapchat(rawUrl, resolvedUrl, html, detected)
-            SocialPlatform.TIKTOK -> extractTikTok(rawUrl, resolvedUrl, html, detected)
-            SocialPlatform.X_TWITTER -> extractXTwitter(rawUrl, resolvedUrl, detected)
-                ?: html?.let { buildDirectAnalysisFromHtml(it, rawUrl, resolvedUrl, detected.platform, detected.contentTypeBadge) }
-            SocialPlatform.INSTAGRAM, SocialPlatform.THREADS -> extractInstagramOrThreads(rawUrl, resolvedUrl, html, detected)
-            SocialPlatform.PINTEREST -> extractPinterest(rawUrl, resolvedUrl, html, detected)
-            SocialPlatform.REDDIT -> extractReddit(rawUrl, resolvedUrl, html, detected)
+            SocialPlatform.SNAPCHAT -> extractSnapchatParallel(rawUrl, resolvedUrl, detected)
+            SocialPlatform.TIKTOK -> extractTikTokParallel(rawUrl, resolvedUrl, detected)
+            SocialPlatform.X_TWITTER -> extractXTwitterParallel(rawUrl, resolvedUrl, detected)
+            SocialPlatform.INSTAGRAM -> extractInstagramParallel(rawUrl, resolvedUrl, detected)
+            SocialPlatform.THREADS -> extractThreadsParallel(rawUrl, resolvedUrl, detected)
+            SocialPlatform.FACEBOOK -> extractFacebookParallel(rawUrl, resolvedUrl, detected)
+            SocialPlatform.PINTEREST -> extractPinterest(rawUrl, resolvedUrl, detected)
+            SocialPlatform.REDDIT -> extractReddit(rawUrl, resolvedUrl, detected)
             SocialPlatform.YOUTUBE -> null
-            else -> html?.let { buildDirectAnalysisFromHtml(it, rawUrl, resolvedUrl, detected.platform, detected.contentTypeBadge) }
+            else -> extractGenericFast(rawUrl, resolvedUrl, detected)
         }
     }
 
-    fun extractSnapchat(
+    private suspend fun extractSnapchatParallel(
         rawUrl: String,
         resolvedUrl: String,
-        initialHtml: String?,
         detected: DetectedLink
     ): MediaAnalysis? {
-        // Always resolve Snapchat links using non-browser UAs first; Chrome UA often receives HTTP 403 / challenge shell.
-        var bestUrl = resolvedUrl
-        var bestHtml: String? = initialHtml?.takeIf { hasSnapchatVideoMarkup(it) }
+        val racers = listOf(
+            HttpClientProvider.WHATSAPP_UA,
+            HttpClientProvider.CURL_UA
+        ).map<String, suspend () -> MediaAnalysis?> { ua ->
+            {
+                val res = HttpClientProvider.getTextAsync(
+                    url = resolvedUrl,
+                    userAgent = ua,
+                    allowErrorBody = true
+                )
+                val body = res.body?.takeIf { hasSnapchatVideoMarkup(it) }
+                if (body != null) {
+                    val finalUrl = UrlResolver.canonicalizeQuick(res.finalUrl.ifBlank { resolvedUrl })
+                    parseSnapchatHtml(body, rawUrl, finalUrl, detected)
+                } else null
+            }
+        }
+        return HttpClientProvider.raceFirstNonNull(racers)
+    }
 
-        if (bestHtml == null) {
-            val targetIds = extractSnapchatIds(rawUrl, resolvedUrl)
-            val fetchUrls = buildList {
-                add(resolvedUrl)
-                if (rawUrl != resolvedUrl) add(rawUrl)
-                targetIds.firstOrNull()?.let { id ->
-                    if ("/spotlight/" in resolvedUrl || "/spotlight/" in rawUrl) {
-                        add("https://www.snapchat.com/spotlight/$id")
-                    }
-                }
-            }.distinct()
-
-            val uaCandidates = listOf(
-                HttpClientProvider.WHATSAPP_UA,
-                HttpClientProvider.CURL_UA,
-                HttpClientProvider.FACEBOOK_BOT_UA,
-                HttpClientProvider.CHROME_UA
-            )
-
-            outer@ for (candidateUrl in fetchUrls) {
-                for (ua in uaCandidates) {
-                    val res = HttpClientProvider.getText(
-                        url = candidateUrl,
-                        userAgent = ua,
-                        allowErrorBody = true
+    private suspend fun extractTikTokParallel(
+        rawUrl: String,
+        resolvedUrl: String,
+        detected: DetectedLink
+    ): MediaAnalysis? {
+        val encoded = URLEncoder.encode(resolvedUrl, "UTF-8")
+        return HttpClientProvider.raceFirstNonNull(
+            listOf(
+                {
+                    val apiRes = HttpClientProvider.getTextAsync(
+                        url = "https://www.tikwm.com/api/?url=$encoded&hd=1",
+                        userAgent = HttpClientProvider.CHROME_UA
                     )
-                    val body = res.body
-                    if (!body.isNullOrBlank() && hasSnapchatVideoMarkup(body)) {
-                        bestHtml = body
-                        bestUrl = UrlResolver.canonicalizeQuick(res.finalUrl.ifBlank { candidateUrl })
-                        break@outer
+                    apiRes.body?.let { parseTikWmResponse(it, rawUrl, resolvedUrl, detected) }
+                },
+                {
+                    val htmlRes = HttpClientProvider.getTextAsync(
+                        url = resolvedUrl,
+                        userAgent = HttpClientProvider.CHROME_UA
+                    )
+                    htmlRes.body?.let { parseTikTokHtml(it, rawUrl, htmlRes.finalUrl, detected) }
+                }
+            )
+        )
+    }
+
+    private suspend fun extractXTwitterParallel(
+        rawUrl: String,
+        resolvedUrl: String,
+        detected: DetectedLink
+    ): MediaAnalysis? {
+        val tweetId = Regex("""/(?:status|statuses)/(\d+)""", RegexOption.IGNORE_CASE)
+            .find(resolvedUrl)?.groupValues?.getOrNull(1)
+            ?: Regex("""/(?:status|statuses)/(\d+)""", RegexOption.IGNORE_CASE)
+                .find(rawUrl)?.groupValues?.getOrNull(1)
+
+        if (tweetId != null) {
+            return HttpClientProvider.raceFirstNonNull(
+                listOf(
+                    {
+                        val fxRes = HttpClientProvider.getTextAsync(
+                            url = "https://api.fxtwitter.com/i/status/$tweetId",
+                            userAgent = "MesoLink/2.3"
+                        )
+                        fxRes.body?.let { parseFxTwitterJson(it, rawUrl, resolvedUrl, detected) }
+                    },
+                    {
+                        val vxRes = HttpClientProvider.getTextAsync(
+                            url = "https://api.vxtwitter.com/Twitter/status/$tweetId",
+                            userAgent = "MesoLink/2.3"
+                        )
+                        vxRes.body?.let { parseVxTwitterJson(it, rawUrl, resolvedUrl, detected) }
                     }
+                )
+            )
+        }
+
+        val html = HttpClientProvider.getTextAsync(resolvedUrl, userAgent = HttpClientProvider.CHROME_UA).body
+        return html?.let { buildDirectAnalysisFromHtml(it, rawUrl, resolvedUrl, detected.platform, detected.contentTypeBadge) }
+    }
+
+    private suspend fun extractInstagramParallel(
+        rawUrl: String,
+        resolvedUrl: String,
+        detected: DetectedLink
+    ): MediaAnalysis? {
+        val embedUrl = buildInstagramEmbedUrl(resolvedUrl)
+        val racers = buildList<suspend () -> MediaAnalysis?> {
+            if (embedUrl != null) {
+                add {
+                    val body = HttpClientProvider.getTextAsync(embedUrl, userAgent = HttpClientProvider.CHROME_UA).body
+                    body?.let { buildDirectAnalysisFromHtml(it, rawUrl, resolvedUrl, detected.platform, detected.contentTypeBadge) }
+                }
+            }
+            add {
+                val body = HttpClientProvider.getTextAsync(resolvedUrl, userAgent = HttpClientProvider.CHROME_UA).body
+                body?.let { buildDirectAnalysisFromHtml(it, rawUrl, resolvedUrl, detected.platform, detected.contentTypeBadge) }
+            }
+            add {
+                val body = HttpClientProvider.getTextAsync(resolvedUrl, userAgent = HttpClientProvider.ANDROID_CHROME_UA).body
+                body?.let { buildDirectAnalysisFromHtml(it, rawUrl, resolvedUrl, detected.platform, detected.contentTypeBadge) }
+            }
+        }
+        return HttpClientProvider.raceFirstNonNull(racers)
+    }
+
+    private suspend fun extractThreadsParallel(
+        rawUrl: String,
+        resolvedUrl: String,
+        detected: DetectedLink
+    ): MediaAnalysis? {
+        val uas = listOf(
+            HttpClientProvider.WHATSAPP_UA,
+            HttpClientProvider.ANDROID_CHROME_UA,
+            HttpClientProvider.CHROME_UA
+        )
+        val racers = uas.map<String, suspend () -> MediaAnalysis?> { ua ->
+            {
+                val body = HttpClientProvider.getTextAsync(resolvedUrl, userAgent = ua).body
+                body?.let { buildDirectAnalysisFromHtml(it, rawUrl, resolvedUrl, SocialPlatform.THREADS, detected.contentTypeBadge) }
+            }
+        }
+        return HttpClientProvider.raceFirstNonNull(racers)
+    }
+
+    private suspend fun extractFacebookParallel(
+        rawUrl: String,
+        resolvedUrl: String,
+        detected: DetectedLink
+    ): MediaAnalysis? {
+        val uas = listOf(
+            HttpClientProvider.CHROME_UA,
+            HttpClientProvider.ANDROID_CHROME_UA,
+            HttpClientProvider.WHATSAPP_UA
+        )
+        val racers = uas.map<String, suspend () -> MediaAnalysis?> { ua ->
+            {
+                val res = HttpClientProvider.getTextAsync(resolvedUrl, userAgent = ua)
+                res.body?.let { body ->
+                    val canonical = UrlResolver.extractCanonicalVideoUrl(body, SocialPlatform.FACEBOOK) ?: res.finalUrl
+                    buildDirectAnalysisFromHtml(body, rawUrl, canonical, SocialPlatform.FACEBOOK, detected.contentTypeBadge)
                 }
             }
         }
+        return HttpClientProvider.raceFirstNonNull(racers)
+    }
 
-        val html = bestHtml ?: return null
-        return parseSnapchatHtml(html, rawUrl, bestUrl, detected)
+    private fun extractPinterest(
+        rawUrl: String,
+        resolvedUrl: String,
+        detected: DetectedLink
+    ): MediaAnalysis? {
+        val html = HttpClientProvider.getText(resolvedUrl, userAgent = HttpClientProvider.CHROME_UA).body
+            ?: return null
+
+        val mp4Url = firstValidUrlFromPatterns(
+            html,
+            listOf(
+                Regex(""""url"\s*:\s*"(https?:\\?/\\?/v\d*\.pinimg\.com\\?/videos\\?/mc\\?/720p\\?/[^"]+\.mp4[^"]*)""""),
+                Regex(""""url"\s*:\s*"(https?:\\?/\\?/v\d*\.pinimg\.com\\?/videos\\?/[^"]+\.mp4[^"]*)""""),
+                Regex("""(https?://v\d*\.pinimg\.com/videos/[^\s"'\\<>]+\.mp4)""")
+            )
+        )
+        if (mp4Url != null) {
+            val doc = Jsoup.parse(html, resolvedUrl)
+            val title = cleanTitleText(
+                extractMeta(doc, "og:title") ?: doc.title(),
+                SocialPlatform.PINTEREST,
+                detected.contentTypeBadge
+            )
+            return MediaAnalysis(
+                rawUrl = rawUrl,
+                resolvedUrl = resolvedUrl,
+                directMediaUrl = mp4Url,
+                platform = SocialPlatform.PINTEREST,
+                contentTypeBadge = detected.contentTypeBadge,
+                title = title,
+                uploader = "Pinterest",
+                durationSeconds = 0L,
+                thumbnailUrl = extractMeta(doc, "og:image"),
+                videoOptions = listOf(
+                    VideoQualityOption(
+                        id = "pin_best",
+                        label = "HD Quality",
+                        badge = "720p",
+                        height = 720,
+                        fps = null,
+                        estimatedBytes = null,
+                        selector = "best",
+                        directUrl = mp4Url
+                    )
+                ),
+                audioOptions = AudioCodecOption.entries
+            )
+        }
+        return buildDirectAnalysisFromHtml(html, rawUrl, resolvedUrl, SocialPlatform.PINTEREST, detected.contentTypeBadge)
+    }
+
+    private fun extractReddit(
+        rawUrl: String,
+        resolvedUrl: String,
+        detected: DetectedLink
+    ): MediaAnalysis? {
+        val html = HttpClientProvider.getText(resolvedUrl, userAgent = HttpClientProvider.CHROME_UA).body
+            ?: return null
+        val doc = Jsoup.parse(html, resolvedUrl)
+        val player = doc.selectFirst("shreddit-player")
+        val packagedJson = player?.attr("packaged-media-json")
+        if (!packagedJson.isNullOrBlank()) {
+            val mp4 = firstValidUrlFromPatterns(
+                packagedJson,
+                listOf(Regex(""""url"\s*:\s*"(https?:\\?/\\?/[^"]+\.mp4[^"]*)""""))
+            )
+            if (mp4 != null && !mp4.contains("CMAF_", ignoreCase = true)) {
+                val title = cleanTitleText(extractMeta(doc, "og:title") ?: doc.title(), SocialPlatform.REDDIT, detected.contentTypeBadge)
+                return MediaAnalysis(
+                    rawUrl = rawUrl,
+                    resolvedUrl = resolvedUrl,
+                    directMediaUrl = mp4,
+                    platform = SocialPlatform.REDDIT,
+                    contentTypeBadge = detected.contentTypeBadge,
+                    title = title,
+                    uploader = "Reddit",
+                    durationSeconds = 0L,
+                    thumbnailUrl = extractMeta(doc, "og:image"),
+                    videoOptions = listOf(
+                        VideoQualityOption(
+                            id = "reddit_best",
+                            label = "Best Quality",
+                            badge = "720p",
+                            height = 720,
+                            fps = null,
+                            estimatedBytes = null,
+                            selector = "best",
+                            directUrl = mp4
+                        )
+                    ),
+                    audioOptions = AudioCodecOption.entries
+                )
+            }
+        }
+        return null
+    }
+
+    private fun extractGenericFast(
+        rawUrl: String,
+        resolvedUrl: String,
+        detected: DetectedLink
+    ): MediaAnalysis? {
+        val res = HttpClientProvider.getText(resolvedUrl, userAgent = HttpClientProvider.CHROME_UA)
+        val html = res.body ?: return null
+        val canonical = UrlResolver.extractCanonicalVideoUrl(html, detected.platform) ?: res.finalUrl
+        return buildDirectAnalysisFromHtml(html, rawUrl, canonical, detected.platform, detected.contentTypeBadge)
     }
 
     internal fun parseSnapchatHtml(
@@ -126,7 +335,10 @@ internal object PlatformExtractors {
                 else -> "${height}p"
             }
             val title = chosen.title
-                ?.takeUnless { it.equals("Snapchat", ignoreCase = true) || it.startsWith("Spotlight", ignoreCase = true) && chosen.description != null }
+                ?.takeUnless {
+                    it.equals("Snapchat", ignoreCase = true) ||
+                        (it.startsWith("Spotlight", ignoreCase = true) && chosen.description != null)
+                }
                 ?: chosen.description?.take(96)
                 ?: doc.selectFirst("meta[property=og:title]")?.attr("content")?.trim()
                 ?: "Snapchat ${detected.contentTypeBadge}"
@@ -160,7 +372,6 @@ internal object PlatformExtractors {
             )
         }
 
-        // Fallback: parse embedded Next.js data / sc-cdn URLs while avoiding image previews (.256. / square.jpeg)
         val scCdnVideo = firstValidUrlFromPatterns(
             html,
             listOf(
@@ -203,27 +414,6 @@ internal object PlatformExtractors {
         }
 
         return buildDirectAnalysisFromHtml(html, rawUrl, resolvedUrl, SocialPlatform.SNAPCHAT, detected.contentTypeBadge)
-    }
-
-    private fun extractTikTok(
-        rawUrl: String,
-        resolvedUrl: String,
-        initialHtml: String?,
-        detected: DetectedLink
-    ): MediaAnalysis? {
-        // Strategy 1: Parse hydrated JSON from TikTok HTML when reachable
-        if (!initialHtml.isNullOrBlank()) {
-            parseTikTokHtml(initialHtml, rawUrl, resolvedUrl, detected)?.let { return it }
-        }
-
-        // Strategy 2: Fast public TikWM JSON API (watermarks removed + HD + original music track)
-        val encoded = URLEncoder.encode(resolvedUrl, "UTF-8")
-        val apiRes = HttpClientProvider.getText(
-            url = "https://www.tikwm.com/api/?url=$encoded&hd=1",
-            userAgent = HttpClientProvider.CHROME_UA
-        )
-        val body = apiRes.body ?: return null
-        return parseTikWmResponse(body, rawUrl, resolvedUrl, detected)
     }
 
     internal fun parseTikTokHtml(
@@ -363,27 +553,6 @@ internal object PlatformExtractors {
         }.getOrNull()
     }
 
-    private fun extractXTwitter(
-        rawUrl: String,
-        resolvedUrl: String,
-        detected: DetectedLink
-    ): MediaAnalysis? {
-        val tweetId = Regex("""/(?:status|statuses)/(\d+)""", RegexOption.IGNORE_CASE)
-            .find(resolvedUrl)?.groupValues?.getOrNull(1)
-            ?: Regex("""/(?:status|statuses)/(\d+)""", RegexOption.IGNORE_CASE)
-                .find(rawUrl)?.groupValues?.getOrNull(1)
-            ?: return null
-
-        val fxRes = HttpClientProvider.getText(
-            url = "https://api.fxtwitter.com/i/status/$tweetId",
-            userAgent = "MesoLink/2.3"
-        )
-        fxRes.body?.let { body ->
-            parseFxTwitterJson(body, rawUrl, resolvedUrl, detected)?.let { return it }
-        }
-        return null
-    }
-
     internal fun parseFxTwitterJson(
         jsonText: String,
         rawUrl: String,
@@ -457,141 +626,53 @@ internal object PlatformExtractors {
         }.getOrNull()
     }
 
-    private fun extractInstagramOrThreads(
+    internal fun parseVxTwitterJson(
+        jsonText: String,
         rawUrl: String,
         resolvedUrl: String,
-        initialHtml: String?,
         detected: DetectedLink
     ): MediaAnalysis? {
-        initialHtml?.let {
-            buildDirectAnalysisFromHtml(it, rawUrl, resolvedUrl, detected.platform, detected.contentTypeBadge)
-                ?.let { analysis -> return analysis }
-        }
+        return runCatching {
+            val root = JsonParser.parseString(jsonText).asJsonObject
+            val mediaArr = root.getAsJsonArray("media_extended") ?: return@runCatching null
+            val vid = mediaArr.firstOrNull { el ->
+                el.isJsonObject && el.asJsonObject.get("type")?.asString in listOf("video", "gif")
+            }?.asJsonObject ?: return@runCatching null
 
-        if (detected.platform == SocialPlatform.INSTAGRAM) {
-            val embedUrl = buildInstagramEmbedUrl(resolvedUrl)
-            if (embedUrl != null) {
-                val embedRes = HttpClientProvider.getText(embedUrl, userAgent = HttpClientProvider.CHROME_UA)
-                embedRes.body?.let { body ->
-                    buildDirectAnalysisFromHtml(body, rawUrl, resolvedUrl, detected.platform, detected.contentTypeBadge)
-                        ?.let { return it }
-                }
-            }
-        } else if (detected.platform == SocialPlatform.THREADS) {
-            val altUrls = listOf(
-                resolvedUrl,
-                resolvedUrl.replace("threads.net", "threads.com"),
-                resolvedUrl.replace("threads.com", "threads.net")
-            ).distinct()
-            for (alt in altUrls) {
-                for (ua in listOf(HttpClientProvider.WHATSAPP_UA, HttpClientProvider.ANDROID_CHROME_UA, HttpClientProvider.CHROME_UA)) {
-                    val res = HttpClientProvider.getText(alt, userAgent = ua)
-                    res.body?.let { body ->
-                        buildDirectAnalysisFromHtml(body, rawUrl, resolvedUrl, SocialPlatform.THREADS, detected.contentTypeBadge)
-                            ?.let { return it }
-                    }
-                }
-            }
-        }
-        return null
-    }
+            val url = vid.get("url")?.asString?.takeIf { it.startsWith("http") } ?: return@runCatching null
+            val height = extractResolutionHeightFromUrl(url)
+                ?: vid.getAsJsonObject("size")?.get("height")?.asInt
+                ?: 720
+            val durationSec = vid.get("duration_millis")?.asLong?.div(1000L)?.coerceAtLeast(0L) ?: 0L
+            val title = root.get("text")?.asString?.trim()?.takeIf { it.isNotBlank() }?.take(120) ?: "X Video"
+            val author = root.get("user_name")?.asString?.takeIf { it.isNotBlank() } ?: "X"
+            val thumb = vid.get("thumbnail_url")?.asString?.takeIf { it.startsWith("http") }
 
-    private fun extractPinterest(
-        rawUrl: String,
-        resolvedUrl: String,
-        initialHtml: String?,
-        detected: DetectedLink
-    ): MediaAnalysis? {
-        val html = initialHtml ?: HttpClientProvider.getText(resolvedUrl, userAgent = HttpClientProvider.CHROME_UA).body
-            ?: return null
-
-        val mp4Url = firstValidUrlFromPatterns(
-            html,
-            listOf(
-                Regex(""""url"\s*:\s*"(https?:\\?/\\?/v\d*\.pinimg\.com\\?/videos\\?/mc\\?/720p\\?/[^"]+\.mp4[^"]*)""""),
-                Regex(""""url"\s*:\s*"(https?:\\?/\\?/v\d*\.pinimg\.com\\?/videos\\?/[^"]+\.mp4[^"]*)""""),
-                Regex("""(https?://v\d*\.pinimg\.com/videos/[^\s"'\\<>]+\.mp4)""")
-            )
-        )
-        if (mp4Url != null) {
-            val doc = Jsoup.parse(html, resolvedUrl)
-            val title = cleanTitleText(
-                extractMeta(doc, "og:title") ?: doc.title(),
-                SocialPlatform.PINTEREST,
-                detected.contentTypeBadge
-            )
-            return MediaAnalysis(
+            MediaAnalysis(
                 rawUrl = rawUrl,
-                resolvedUrl = resolvedUrl,
-                directMediaUrl = mp4Url,
-                platform = SocialPlatform.PINTEREST,
+                resolvedUrl = root.get("tweetURL")?.asString ?: resolvedUrl,
+                directMediaUrl = url,
+                platform = SocialPlatform.X_TWITTER,
                 contentTypeBadge = detected.contentTypeBadge,
                 title = title,
-                uploader = "Pinterest",
-                durationSeconds = 0L,
-                thumbnailUrl = extractMeta(doc, "og:image"),
+                uploader = author,
+                durationSeconds = durationSec,
+                thumbnailUrl = thumb,
                 videoOptions = listOf(
                     VideoQualityOption(
-                        id = "pin_best",
-                        label = "HD Quality",
-                        badge = "720p",
-                        height = 720,
+                        id = "best",
+                        label = "Best Quality · ${height}p",
+                        badge = "${height}p",
+                        height = height,
                         fps = null,
                         estimatedBytes = null,
                         selector = "best",
-                        directUrl = mp4Url
+                        directUrl = url
                     )
                 ),
                 audioOptions = AudioCodecOption.entries
             )
-        }
-        return buildDirectAnalysisFromHtml(html, rawUrl, resolvedUrl, SocialPlatform.PINTEREST, detected.contentTypeBadge)
-    }
-
-    private fun extractReddit(
-        rawUrl: String,
-        resolvedUrl: String,
-        initialHtml: String?,
-        detected: DetectedLink
-    ): MediaAnalysis? {
-        val html = initialHtml ?: return null
-        val doc = Jsoup.parse(html, resolvedUrl)
-        val player = doc.selectFirst("shreddit-player")
-        val packagedJson = player?.attr("packaged-media-json")
-        if (!packagedJson.isNullOrBlank()) {
-            val mp4 = firstValidUrlFromPatterns(
-                packagedJson,
-                listOf(Regex(""""url"\s*:\s*"(https?:\\?/\\?/[^"]+\.mp4[^"]*)""""))
-            )
-            if (mp4 != null && !mp4.contains("CMAF_", ignoreCase = true)) {
-                val title = cleanTitleText(extractMeta(doc, "og:title") ?: doc.title(), SocialPlatform.REDDIT, detected.contentTypeBadge)
-                return MediaAnalysis(
-                    rawUrl = rawUrl,
-                    resolvedUrl = resolvedUrl,
-                    directMediaUrl = mp4,
-                    platform = SocialPlatform.REDDIT,
-                    contentTypeBadge = detected.contentTypeBadge,
-                    title = title,
-                    uploader = "Reddit",
-                    durationSeconds = 0L,
-                    thumbnailUrl = extractMeta(doc, "og:image"),
-                    videoOptions = listOf(
-                        VideoQualityOption(
-                            id = "reddit_best",
-                            label = "Best Quality",
-                            badge = "720p",
-                            height = 720,
-                            fps = null,
-                            estimatedBytes = null,
-                            selector = "best",
-                            directUrl = mp4
-                        )
-                    ),
-                    audioOptions = AudioCodecOption.entries
-                )
-            }
-        }
-        return null
+        }.getOrNull()
     }
 
     fun buildDirectAnalysisFromHtml(
@@ -781,7 +862,7 @@ internal object PlatformExtractors {
     private fun hasSnapchatVideoMarkup(html: String): Boolean {
         return "\"@type\":\"VideoObject\"" in html ||
             "\"@type\": \"VideoObject\"" in html ||
-            "sc-cdn.net" in html && ("contentUrl" in html || "__next_f" in html || "__NEXT_DATA__" in html)
+            ("sc-cdn.net" in html && ("contentUrl" in html || "__next_f" in html || "__NEXT_DATA__" in html))
     }
 
     private fun extractSnapchatIds(rawUrl: String, resolvedUrl: String): List<String> {
