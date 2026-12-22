@@ -93,13 +93,15 @@ data class VideoQualityOption(
     val fps: Int?,
     val estimatedBytes: Long?,
     val selector: String,
-    val directUrl: String? = null
+    val directUrl: String? = null,
+    val directAudioUrl: String? = null
 )
 
 data class MediaAnalysis(
     val rawUrl: String,
     val resolvedUrl: String,
     val directMediaUrl: String? = null,
+    val directAudioUrl: String? = null,
     val platform: SocialPlatform,
     val contentTypeBadge: String,
     val title: String,
@@ -131,6 +133,7 @@ data class DownloadTask(
     val id: String = UUID.randomUUID().toString(),
     val url: String,
     val directMediaUrl: String? = null,
+    val directAudioUrl: String? = null,
     val title: String,
     val uploader: String,
     val platform: SocialPlatform,

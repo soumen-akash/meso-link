@@ -11,8 +11,8 @@ android {
         applicationId = "app.reeldrop"
         minSdk = 24
         targetSdk = 34
-        versionCode = 7
-        versionName = "2.2.1"
+        versionCode = 8
+        versionName = "2.3.0"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -45,6 +45,7 @@ android {
     }
 
     compileOptions {
+        isCoreLibraryDesugaringEnabled = true
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
@@ -94,6 +95,10 @@ dependencies {
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.1")
     implementation("com.google.code.gson:gson:2.10.1")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("org.jsoup:jsoup:1.18.3")
+    implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.26.1")
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.5")
 
     implementation("io.github.junkfood02.youtubedl-android:library:$youtubedlAndroidVersion")
     implementation("io.github.junkfood02.youtubedl-android:ffmpeg:$youtubedlAndroidVersion")

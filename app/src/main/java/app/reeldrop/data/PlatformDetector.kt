@@ -68,11 +68,13 @@ object PlatformDetector {
             host == "threads.net" || host.endsWith(".threads.net") || host == "threads.com" || host.endsWith(".threads.com") ->
                 SocialPlatform.THREADS
             host == "x.com" || host.endsWith(".x.com") || host == "twitter.com" || host.endsWith(".twitter.com") ||
-                host == "t.co" || host.endsWith("fxtwitter.com") || host.endsWith("vxtwitter.com") ->
+                host == "t.co" || host.endsWith("fxtwitter.com") || host.endsWith("vxtwitter.com") ||
+                host.endsWith("fixupx.com") ->
                 SocialPlatform.X_TWITTER
             host == "snapchat.com" || host.endsWith(".snapchat.com") ->
                 SocialPlatform.SNAPCHAT
-            host == "reddit.com" || host.endsWith(".reddit.com") || host == "redd.it" ->
+            host == "reddit.com" || host.endsWith(".reddit.com") || host == "redd.it" ||
+                host == "v.redd.it" || host == "rxddit.com" || host == "vxreddit.com" ->
                 SocialPlatform.REDDIT
             host == "pinterest.com" || host.endsWith(".pinterest.com") || host == "pin.it" ->
                 SocialPlatform.PINTEREST
@@ -112,7 +114,7 @@ object PlatformDetector {
             SocialPlatform.X_TWITTER -> "X Video"
             SocialPlatform.SNAPCHAT -> when {
                 "/spotlight/" in path -> "Spotlight"
-                "/stories/" in path || host.startsWith("story.") -> "Story"
+                "/stories/" in path || "/s/" in path || host.startsWith("story.") -> "Story"
                 else -> "Snap Video"
             }
             SocialPlatform.TWITCH -> if ("/clip/" in path || host.startsWith("clips.")) "Clip" else "Video"

@@ -1,6 +1,7 @@
 package app.reeldrop
 
 import app.reeldrop.data.PlatformDetector
+import app.reeldrop.data.PlatformExtractors
 import app.reeldrop.data.StorageRouter
 import app.reeldrop.data.UrlResolver
 import app.reeldrop.domain.model.MediaFormatters
@@ -144,5 +145,123 @@ class ReelDropUnitTests {
         assertEquals("https://video.fbcdn.net/hd.mp4?a=1&b=2", analysis.directMediaUrl)
         assertEquals(2, analysis.videoOptions.size)
         assertEquals("https://scontent.fbcdn.net/thumb.jpg", analysis.thumbnailUrl)
+    }
+
+    @Test
+    fun detectsSnapchatShortAndStoryLinks() {
+        val shortSnap = PlatformDetector.detect("https://t.snapchat.com/AbCdEf12")
+        assertNotNull(shortSnap)
+        assertEquals(SocialPlatform.SNAPCHAT, shortSnap!!.platform)
+
+        val userSpot = PlatformDetector.detect("https://www.snapchat.com/@creator/spotlight/W7_EDlXWTBiXAEEniNoMPwAAYeHh3ZnR0bW9xAaE6-l9s?share_id=123")
+        assertNotNull(userSpot)
+        assertEquals(SocialPlatform.SNAPCHAT, userSpot!!.platform)
+        assertEquals("Spotlight", userSpot.contentTypeBadge)
+
+        val story = PlatformDetector.detect("https://story.snapchat.com/s/testStory123")
+        assertNotNull(story)
+        assertEquals(SocialPlatform.SNAPCHAT, story!!.platform)
+        assertEquals("Story", story.contentTypeBadge)
+    }
+
+    @Test
+    fun extractsSnapchatSpotlightJsonLdAndIsoDuration() {
+        val targetId = "W7_EDlXWTBiXAEEniNoMPwAAYeHh3ZnR0bW9xAaE6-l9sAaE6-l9MAAAAAQ"
+        val sampleHtml = """
+            <html><head>
+            <meta property="og:title" content="Creator on Snapchat"/>
+            <script type="application/ld+json">
+            {"@context":"https://schema.org","@type":"BreadcrumbList"}
+            </script>
+            <script type="application/ld+json">
+            {
+              "@context":"https://schema.org",
+              "@type":"VideoObject",
+              "url":"https://www.snapchat.com/@demo/spotlight/$targetId",
+              "name":"Night Walk Spotlight",
+              "thumbnailUrl":"https://bolt-gcdn.sc-cdn.net/u/abc.256.IRZXSOY?uc=46",
+              "contentUrl":"https://bolt-gcdn.sc-cdn.net/u/abc.27.IRZXSOY?mo=123&uc=46",
+              "duration":"PT1M5.4S",
+              "width":720,
+              "height":1280,
+              "creator":{"@type":"Person","name":"Demo Creator","alternateName":"demo"}
+            }
+            </script>
+            </head><body></body></html>
+        """.trimIndent()
+
+        val detected = PlatformDetector.detect("https://www.snapchat.com/spotlight/$targetId")!!
+        val analysis = PlatformExtractors.parseSnapchatHtml(
+            html = sampleHtml,
+            rawUrl = detected.normalizedUrl,
+            resolvedUrl = detected.normalizedUrl,
+            detected = detected
+        )
+        assertNotNull(analysis)
+        assertEquals("Night Walk Spotlight", analysis!!.title)
+        assertEquals("Demo Creator", analysis.uploader)
+        assertEquals(65L, analysis.durationSeconds)
+        assertEquals("https://bolt-gcdn.sc-cdn.net/u/abc.27.IRZXSOY?mo=123&uc=46", analysis.directMediaUrl)
+        assertEquals(1280, analysis.videoOptions.first().height)
+        assertEquals("1080p", analysis.videoOptions.first().badge)
+    }
+
+    @Test
+    fun parsesFxTwitterAndTikWmPayloads() {
+        val fxJson = """
+            {
+              "code": 200,
+              "tweet": {
+                "url": "https://x.com/demo/status/123456",
+                "text": "Rocket Launch Clip",
+                "author": { "name": "Space Demo" },
+                "media": {
+                  "all": [{
+                    "type": "video",
+                    "duration": 29.6,
+                    "height": 1080,
+                    "thumbnail_url": "https://pbs.twimg.com/thumb.jpg",
+                    "variants": [
+                      { "url": "https://video.twimg.com/vid/1280x720/a.mp4", "bitrate": 2176000, "content_type": "video/mp4" },
+                      { "url": "https://video.twimg.com/vid/1920x1080/b.mp4", "bitrate": 10368000, "content_type": "video/mp4" },
+                      { "url": "https://video.twimg.com/pl/c.m3u8", "bitrate": 0, "content_type": "application/x-mpegURL" }
+                    ]
+                  }]
+                }
+              }
+            }
+        """.trimIndent()
+        val xDetected = PlatformDetector.detect("https://x.com/demo/status/123456")!!
+        val xParsed = PlatformExtractors.parseFxTwitterJson(fxJson, xDetected.normalizedUrl, xDetected.normalizedUrl, xDetected)
+        assertNotNull(xParsed)
+        assertEquals("Rocket Launch Clip", xParsed!!.title)
+        assertEquals("Space Demo", xParsed.uploader)
+        assertEquals(29L, xParsed.durationSeconds)
+        assertEquals("https://video.twimg.com/vid/1920x1080/b.mp4", xParsed.directMediaUrl)
+        assertEquals(2, xParsed.videoOptions.size)
+
+        val tikWmJson = """
+            {
+              "code": 0,
+              "data": {
+                "title": "Dance Clip",
+                "duration": 24,
+                "hdplay": "https://cdn.tiktok.com/hd.mp4",
+                "play": "https://cdn.tiktok.com/sd.mp4",
+                "hd_size": 3360445,
+                "size": 1500000,
+                "music": "https://cdn.tiktok.com/audio.mp3",
+                "cover": "https://cdn.tiktok.com/cover.jpg",
+                "author": { "nickname": "Creator" }
+              }
+            }
+        """.trimIndent()
+        val ttDetected = PlatformDetector.detect("https://www.tiktok.com/@creator/video/7106594312292453675")!!
+        val ttParsed = PlatformExtractors.parseTikWmResponse(tikWmJson, ttDetected.normalizedUrl, ttDetected.normalizedUrl, ttDetected)
+        assertNotNull(ttParsed)
+        assertEquals("Dance Clip", ttParsed!!.title)
+        assertEquals("https://cdn.tiktok.com/hd.mp4", ttParsed.directMediaUrl)
+        assertEquals("https://cdn.tiktok.com/audio.mp3", ttParsed.directAudioUrl)
+        assertEquals(24L, ttParsed.durationSeconds)
     }
 }

@@ -137,6 +137,41 @@ object FFmpegHelper {
         }
     }
 
+    suspend fun muxVideoAndAudio(
+        context: Context,
+        videoFile: File,
+        audioFile: File,
+        outputFile: File
+    ): File = withContext(Dispatchers.IO) {
+        val copyArgs = listOf(
+            "-y",
+            "-i", videoFile.absolutePath,
+            "-i", audioFile.absolutePath,
+            "-c:v", "copy",
+            "-c:a", "copy",
+            "-movflags", "+faststart",
+            outputFile.absolutePath
+        )
+        if (runFFmpeg(context, copyArgs) && outputFile.exists() && outputFile.length() > 1024L) {
+            return@withContext outputFile
+        }
+        val aacArgs = listOf(
+            "-y",
+            "-i", videoFile.absolutePath,
+            "-i", audioFile.absolutePath,
+            "-c:v", "copy",
+            "-c:a", "aac",
+            "-b:a", "192k",
+            "-movflags", "+faststart",
+            outputFile.absolutePath
+        )
+        if (runFFmpeg(context, aacArgs) && outputFile.exists() && outputFile.length() > 1024L) {
+            outputFile
+        } else {
+            error("Could not combine video and audio streams")
+        }
+    }
+
     suspend fun preparePlayableCacheVideo(
         context: Context,
         cacheKey: String,

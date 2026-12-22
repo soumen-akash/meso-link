@@ -179,6 +179,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val task = DownloadTask(
             url = analysis.resolvedUrl,
             directMediaUrl = quality.directUrl ?: analysis.directMediaUrl,
+            directAudioUrl = quality.directAudioUrl,
             title = analysis.title,
             uploader = analysis.uploader,
             platform = analysis.platform,
@@ -230,7 +231,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val cfg = settings.value
         val task = DownloadTask(
             url = analysis.resolvedUrl,
-            directMediaUrl = analysis.directMediaUrl,
+            directMediaUrl = analysis.directAudioUrl ?: analysis.directMediaUrl,
             title = analysis.title,
             uploader = analysis.uploader,
             platform = analysis.platform,
